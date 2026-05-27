@@ -43,11 +43,17 @@ for _logger_name in [
     "aiogram",
     "aiogram.event",
     "aiogram.dispatcher",
-    "uvicorn",
-    "uvicorn.access",
-    "uvicorn.error",
 ]:
     logging.getLogger(_logger_name).setLevel(max(LOG_LEVEL_VALUE, logging.ERROR))
+
+# Uvicorn: tampilkan startup/shutdown info kalau LOG_LEVEL <= INFO
+for _logger_name in [
+    "uvicorn",
+    "uvicorn.error",
+]:
+    logging.getLogger(_logger_name).setLevel(LOG_LEVEL_VALUE)
+# Access log (per-request) tetap disembunyikan agar tidak spam
+logging.getLogger("uvicorn.access").setLevel(logging.ERROR)
 
 logger = logging.getLogger("fsub")
 
@@ -583,7 +589,7 @@ def apply_log_runtime_level() -> None:
     logging.getLogger("aiogram.event").setLevel(logging.ERROR if only_errors else logging.WARNING)
     logging.getLogger("aiogram.dispatcher").setLevel(logging.ERROR if only_errors else logging.WARNING)
     logging.getLogger("uvicorn.access").setLevel(logging.ERROR)
-    logging.getLogger("uvicorn.error").setLevel(logging.ERROR if only_errors else logging.INFO)
+    logging.getLogger("uvicorn.error").setLevel(logging.ERROR if only_errors else LOG_LEVEL_VALUE)
 
 
 def clean_global_runtime_settings(raw: Optional[Dict[str, Any]]) -> Dict[str, Any]:
@@ -3284,7 +3290,7 @@ async def start_bot_runner(bot_doc: Dict[str, Any], request: Optional[Request] =
             )
             invalidate_bot_cache(bot_doc["_id"])
             bot_runners[bot_key] = {"bot": bot, "dp": dp, "secret": secret, "username": me.username}
-            logger.debug("Webhook set for @%s -> %s", me.username, webhook_url)
+            logger.info("Webhook set for @%s -> %s", me.username, webhook_url)
             return {"message": f"Bot @{me.username} started via webhook.", "username": me.username, "bot_id": me.id, "webhook_url": webhook_url}
         except Exception as exc:
             with suppress(Exception):
@@ -3376,7 +3382,7 @@ async def on_startup():
         return
     await load_global_runtime_settings()
     await migrate_old_global_settings()
-    logger.debug(
+    logger.info(
         "FSub ready | webhook=%s | fast_join=%s | smart_join=%s | permanent_join_cache=%s | join_recheck_interval=%ss | join_timeout=%ss | instant_link=%s | get_reset=%s | direct_channel_import=%s | get_command=%s | custom_caption=%s | join_cache=%ss | item_cache=%ss | bot_cache=%ss",
         WEBHOOK_BASE_URL,
         FAST_JOIN_PROMPT,
