@@ -294,6 +294,25 @@ bot_doc_cache: Dict[str, Dict[str, Any]] = {}
 item_cache: Dict[str, Dict[str, Any]] = {}
 join_verify_cache: Dict[str, float] = {}
 storage_post_ignore_cache: Dict[str, float] = {}
+# Batas ukuran cache agar RAM tidak membengkak tanpa batas.
+MAX_BOT_DOC_CACHE = int(os.getenv("MAX_BOT_DOC_CACHE", "200") or "200")
+MAX_ITEM_CACHE = int(os.getenv("MAX_ITEM_CACHE", "5000") or "5000")
+MAX_JOIN_VERIFY_CACHE = int(os.getenv("MAX_JOIN_VERIFY_CACHE", "10000") or "10000")
+MAX_STORAGE_POST_IGNORE_CACHE = int(os.getenv("MAX_STORAGE_POST_IGNORE_CACHE", "2000") or "2000")
+
+
+def _evict_cache(cache: Dict[str, Any], max_size: int) -> None:
+    """Hapus entry terlama jika cache melebihi batas. Sederhana: buang 20% tertua."""
+    if len(cache) <= max_size:
+        return
+    to_remove = len(cache) - int(max_size * 0.8)
+    if to_remove <= 0:
+        return
+    keys = list(cache.keys())[:to_remove]
+    for key in keys:
+        cache.pop(key, None)
+
+
 active_operation_locks: set[str] = set()
 operation_lock = asyncio.Lock()
 
@@ -1393,6 +1412,7 @@ async def get_cached_bot_doc(bot_object_id: str) -> Optional[Dict[str, Any]]:
         return None
     doc = await db.bots.find_one({"_id": oid})
     if doc:
+        _evict_cache(bot_doc_cache, MAX_BOT_DOC_CACHE)
         bot_doc_cache[bot_object_id] = {"time": now, "data": doc}
     else:
         bot_doc_cache.pop(bot_object_id, None)
@@ -1500,6 +1520,7 @@ async def has_join_verification(bot_doc: Dict[str, Any], user_id: Any) -> bool:
                 return False
 
     if join_verify_cache_ttl > 0:
+        _evict_cache(join_verify_cache, MAX_JOIN_VERIFY_CACHE)
         join_verify_cache[_join_cache_key(bot_oid, user_id_int)] = time.monotonic()
     return True
 
@@ -1516,6 +1537,7 @@ async def mark_join_verified(bot_object_id: Any, user_id: Any, bot_doc: Optional
     permanent_join_cache = bool(perf.get("permanent_join_cache", PERMANENT_JOIN_CACHE))
 
     if join_verify_cache_ttl > 0:
+        _evict_cache(join_verify_cache, MAX_JOIN_VERIFY_CACHE)
         join_verify_cache[_join_cache_key(bot_oid, user_id_int)] = time.monotonic()
 
     if permanent_join_cache and db is not None and bot_doc is not None:
@@ -1879,6 +1901,7 @@ async def find_item_for_bot(code: str, bot_doc: Dict[str, Any]) -> Optional[Dict
         item = await db.items.find_one({"code": code, "bot_id": bot_doc.get("bot_id")})
 
     if item and item_cache_ttl > 0:
+        _evict_cache(item_cache, MAX_ITEM_CACHE)
         item_cache[cache_key] = {"time": now, "data": item}
     return item
 
@@ -1895,6 +1918,7 @@ def clean_storage_ignore_cache():
 def mark_storage_post_ignored(chat_id: Any, message_id: Any):
     """Cegah post hasil copy background dibuat menjadi link baru lagi oleh channel_post."""
     clean_storage_ignore_cache()
+    _evict_cache(storage_post_ignore_cache, MAX_STORAGE_POST_IGNORE_CACHE)
     storage_post_ignore_cache[f"{chat_id}:{message_id}"] = time.monotonic() + runtime_int("storage_ignore_ttl")
 
 
@@ -2758,8 +2782,16 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         await mark_join_verified(bot_oid, callback.from_user.id, bot_doc)
         with suppress(TelegramAPIError, AttributeError):
             await callback.message.delete()
-        with suppress(TelegramAPIError, AttributeError):
+        # Kirim konten langsung ke user via chat_id agar tidak gagal kalau pesan sudah InaccessibleMessage.
+        try:
             await send_item_to_user(callback.bot, callback.message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
+        except (TelegramAPIError, AttributeError):
+            # Fallback: kirim langsung ke user_id jika callback.message tidak bisa dipakai
+            with suppress(TelegramAPIError):
+                await callback.bot.send_message(
+                    chat_id=callback.from_user.id,
+                    text="✅ Verifikasi berhasil. Silakan klik link lagi untuk menerima konten.",
+                )
 
     @router.chat_member()
     async def on_required_channel_member_update(event: ChatMemberUpdated):
@@ -3253,55 +3285,59 @@ async def start_bot_runner(bot_doc: Dict[str, Any], request: Optional[Request] =
             detail="WEBHOOK_BASE_URL harus URL publik HTTPS backend, contoh: https://domain-backend.easypanel.host",
         )
 
+    # Cek cepat apakah sudah running (lock singkat hanya untuk baca dict).
     async with runner_lock:
         existing = bot_runners.get(bot_key)
         if existing:
             return {"message": "Bot sudah running via webhook.", "webhook_url": build_webhook_url(bot_key)}
 
-        bot = await get_bot_instance(bot_doc)
-        try:
-            me = await bot.get_me()
-            secret = await ensure_webhook_secret(bot_doc)
-            dp = create_dispatcher(bot_key)
-            webhook_url = build_webhook_url(bot_key)
+    # Proses berat (get_me, set_webhook) dilakukan di luar lock agar bot lain bisa start paralel.
+    bot = await get_bot_instance(bot_doc)
+    try:
+        me = await bot.get_me()
+        secret = await ensure_webhook_secret(bot_doc)
+        dp = create_dispatcher(bot_key)
+        webhook_url = build_webhook_url(bot_key)
 
-            # Hapus polling/getUpdates yang tertinggal dari mode lama, lalu aktifkan webhook.
-            # drop_pending_updates default true agar backlog polling lama tidak membuat bot terasa lambat.
-            await bot.delete_webhook(drop_pending_updates=runtime_bool("webhook_drop_pending_updates"))
-            await bot.set_webhook(
-                url=webhook_url,
-                secret_token=secret,
-                drop_pending_updates=runtime_bool("webhook_drop_pending_updates"),
-                allowed_updates=dp.resolve_used_update_types(),
-            )
+        await bot.delete_webhook(drop_pending_updates=runtime_bool("webhook_drop_pending_updates"))
+        await bot.set_webhook(
+            url=webhook_url,
+            secret_token=secret,
+            drop_pending_updates=runtime_bool("webhook_drop_pending_updates"),
+            allowed_updates=dp.resolve_used_update_types(),
+        )
 
-            await db.bots.update_one(
-                {"_id": bot_doc["_id"]},
-                {"$set": {
-                    "bot_id": me.id,
-                    "username": me.username,
-                    "first_name": me.first_name,
-                    "is_running": True,
-                    "run_mode": "webhook",
-                    "webhook_url": webhook_url,
-                    "last_error": None,
-                    "updated_at": now_utc(),
-                }},
-            )
-            invalidate_bot_cache(bot_doc["_id"])
+        await db.bots.update_one(
+            {"_id": bot_doc["_id"]},
+            {"$set": {
+                "bot_id": me.id,
+                "username": me.username,
+                "first_name": me.first_name,
+                "is_running": True,
+                "run_mode": "webhook",
+                "webhook_url": webhook_url,
+                "last_error": None,
+                "updated_at": now_utc(),
+            }},
+        )
+        invalidate_bot_cache(bot_doc["_id"])
+
+        # Lock singkat hanya untuk register ke dict runners.
+        async with runner_lock:
             bot_runners[bot_key] = {"bot": bot, "dp": dp, "secret": secret, "username": me.username}
-            logger.info("Webhook set for @%s -> %s", me.username, webhook_url)
-            return {"message": f"Bot @{me.username} started via webhook.", "username": me.username, "bot_id": me.id, "webhook_url": webhook_url}
-        except Exception as exc:
-            with suppress(Exception):
-                await bot.session.close()
-            await db.bots.update_one(
-                {"_id": bot_doc["_id"]},
-                {"$set": {"is_running": False, "last_error": str(exc), "updated_at": now_utc()}},
-            )
-            invalidate_bot_cache(bot_doc["_id"])
-            logger.exception("Gagal start webhook bot")
-            raise
+
+        logger.info("Webhook set for @%s -> %s", me.username, webhook_url)
+        return {"message": f"Bot @{me.username} started via webhook.", "username": me.username, "bot_id": me.id, "webhook_url": webhook_url}
+    except Exception as exc:
+        with suppress(Exception):
+            await bot.session.close()
+        await db.bots.update_one(
+            {"_id": bot_doc["_id"]},
+            {"$set": {"is_running": False, "last_error": str(exc), "updated_at": now_utc()}},
+        )
+        invalidate_bot_cache(bot_doc["_id"])
+        logger.exception("Gagal start webhook bot")
+        raise
 
 
 async def stop_bot_runner(bot_object_id: ObjectId) -> Dict[str, Any]:
