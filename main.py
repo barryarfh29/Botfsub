@@ -2663,14 +2663,6 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             )
             return
 
-        item = await find_item_for_bot(args, bot_doc)
-        if not item:
-            await message.answer(
-                render_custom_text(bot_doc, "invalid_code_message", user=message.from_user),
-                disable_web_page_preview=bool(get_bot_performance_settings(bot_doc).get("disable_link_preview", True)),
-            )
-            return
-
         required_channels = list(bot_doc.get("required_channels", []) or [])
         bot_oid = str(bot_doc.get("_id"))
         perf = get_bot_performance_settings(bot_doc)
@@ -2678,14 +2670,28 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         smart_fast_join_check = bool(perf.get("smart_fast_join_check", SMART_FAST_JOIN_CHECK))
         disable_link_preview = bool(perf.get("disable_link_preview", True))
 
+        # Paralel: ambil item + cek join cache bersamaan untuk hemat waktu.
+        item_task = asyncio.ensure_future(find_item_for_bot(args, bot_doc))
+        join_verified_task = asyncio.ensure_future(has_join_verification(bot_doc, message.from_user.id)) if required_channels else None
+
+        item = await item_task
+        if not item:
+            await message.answer(
+                render_custom_text(bot_doc, "invalid_code_message", user=message.from_user),
+                disable_web_page_preview=disable_link_preview,
+            )
+            return
+
+        join_already_verified = (await join_verified_task) if join_verified_task else False
+
         # Smart fast join mode:
         # Tetap cepat, tapi jangan tampilkan tombol join kalau user sebenarnya sudah join.
         # Cek channel wajib dilakukan paralel dengan timeout pendek; jika sudah join semua, konten langsung dikirim.
-        if required_channels and fast_join_prompt and not await has_join_verification(bot_doc, message.from_user.id):
+        if required_channels and fast_join_prompt and not join_already_verified:
             if smart_fast_join_check:
                 missing_fast = await user_joined_all(message.bot, bot_doc, message.from_user.id)
                 if missing_fast:
-                    await clear_join_verified(bot_oid, message.from_user.id)
+                    asyncio.create_task(clear_join_verified(bot_oid, message.from_user.id))
                     await message.answer(
                         render_custom_text(bot_doc, "join_required_message", user=message.from_user),
                         reply_markup=build_join_keyboard(missing_fast, args),
@@ -2694,7 +2700,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                     logger.debug("Smart join prompt shown: bot=%s code=%s missing=%s user=%s", bot_doc.get("username"), args, len(missing_fast), message.from_user.id)
                     return
 
-                await mark_join_verified(bot_oid, message.from_user.id, bot_doc)
+                asyncio.create_task(mark_join_verified(bot_oid, message.from_user.id, bot_doc))
                 await send_item_to_user(message.bot, message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
                 logger.debug("Smart join passed, content sent directly: bot=%s code=%s user=%s", bot_doc.get("username"), args, message.from_user.id)
                 return
@@ -2707,14 +2713,14 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             logger.debug("Fast join prompt shown: bot=%s code=%s user=%s", bot_doc.get("username"), args, message.from_user.id)
             return
 
-        if required_channels and await has_join_verification(bot_doc, message.from_user.id):
+        if required_channels and join_already_verified:
             await send_item_to_user(message.bot, message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
             logger.debug("Permanent join cache hit, content sent directly: bot=%s code=%s user=%s", bot_doc.get("username"), args, message.from_user.id)
             return
 
         missing = await user_joined_all(message.bot, bot_doc, message.from_user.id)
         if missing:
-            await clear_join_verified(bot_oid, message.from_user.id)
+            asyncio.create_task(clear_join_verified(bot_oid, message.from_user.id))
             await message.answer(
                 render_custom_text(bot_doc, "join_required_message", user=message.from_user),
                 reply_markup=build_join_keyboard(missing, args),
@@ -2724,7 +2730,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
 
         if required_channels:
-            await mark_join_verified(bot_oid, message.from_user.id, bot_doc)
+            asyncio.create_task(mark_join_verified(bot_oid, message.from_user.id, bot_doc))
         await send_item_to_user(message.bot, message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
 
     @router.callback_query(F.data == "fsub_help")
@@ -2769,7 +2775,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         bot_oid = str(bot_doc.get("_id"))
         missing = await user_joined_all(callback.bot, bot_doc, callback.from_user.id)
         if missing:
-            await clear_join_verified(bot_oid, callback.from_user.id)
+            asyncio.create_task(clear_join_verified(bot_oid, callback.from_user.id))
             with suppress(TelegramAPIError, AttributeError):
                 await callback.message.edit_reply_markup(reply_markup=build_join_keyboard(missing, code))
             with suppress(TelegramAPIError, AttributeError):
@@ -2779,7 +2785,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 )
             return
 
-        await mark_join_verified(bot_oid, callback.from_user.id, bot_doc)
+        asyncio.create_task(mark_join_verified(bot_oid, callback.from_user.id, bot_doc))
         with suppress(TelegramAPIError, AttributeError):
             await callback.message.delete()
         # Kirim konten langsung ke user via chat_id agar tidak gagal kalau pesan sudah InaccessibleMessage.
@@ -2816,7 +2822,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         status_value = getattr(getattr(event, "new_chat_member", None), "status", None)
         status_text = str(getattr(status_value, "value", status_value or "")).lower()
         if status_text in {"left", "kicked"}:
-            await clear_join_verified(str(bot_doc.get("_id")), user.id)
+            asyncio.create_task(clear_join_verified(str(bot_doc.get("_id")), user.id))
             logger.debug("Permanent join cache cleared by chat_member update: bot=%s chat=%s user=%s", bot_doc.get("username"), chat_id, user.id)
 
     @router.message(Command("ping"))
