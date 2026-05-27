@@ -2721,11 +2721,12 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         if bool(bot_doc.get("maintenance_mode", False)) and not is_allowed_panel_admin(bot_doc, callback.from_user.id if callback.from_user else None):
             await callback.answer("Bot sedang maintenance.", show_alert=True)
             payload = render_maintenance_payload(bot_doc, user=callback.from_user)
-            await callback.message.answer(
-                payload["text"],
-                reply_markup=payload.get("reply_markup"),
-                disable_web_page_preview=disable_link_preview,
-            )
+            with suppress(TelegramAPIError, AttributeError):
+                await callback.message.answer(
+                    payload["text"],
+                    reply_markup=payload.get("reply_markup"),
+                    disable_web_page_preview=disable_link_preview,
+                )
             return
 
         code = callback.data.split(":", 1)[1]
@@ -2739,9 +2740,9 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         missing = await user_joined_all(callback.bot, bot_doc, callback.from_user.id)
         if missing:
             await clear_join_verified(bot_oid, callback.from_user.id)
-            with suppress(TelegramAPIError):
+            with suppress(TelegramAPIError, AttributeError):
                 await callback.message.edit_reply_markup(reply_markup=build_join_keyboard(missing, code))
-            with suppress(TelegramAPIError):
+            with suppress(TelegramAPIError, AttributeError):
                 await callback.message.answer(
                     render_custom_text(bot_doc, "join_required_message", user=callback.from_user),
                     disable_web_page_preview=disable_link_preview,
@@ -2749,9 +2750,10 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
 
         await mark_join_verified(bot_oid, callback.from_user.id, bot_doc)
-        with suppress(TelegramAPIError):
+        with suppress(TelegramAPIError, AttributeError):
             await callback.message.delete()
-        await send_item_to_user(callback.bot, callback.message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
+        with suppress(TelegramAPIError, AttributeError):
+            await send_item_to_user(callback.bot, callback.message, item, protect_content=bool(bot_doc.get("protect_content", False)), bot_doc=bot_doc)
 
     @router.chat_member()
     async def on_required_channel_member_update(event: ChatMemberUpdated):
