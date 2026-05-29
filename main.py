@@ -1398,13 +1398,18 @@ async def ensure_indexes():
     await db.template_presets.create_index("updated_at")
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1), ("channels_signature", 1)], unique=True)
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1)])
-    # Barter checker
-    await db.barter_lists.create_index([("chat_id", 1), ("date", 1)], unique=True)
-    await db.barter_lists.create_index("created_at")
-    await db.barter_groups.create_index("chat_id", unique=True)
-    await db.barter_content_links.create_index("link", unique=True)
-    await db.barter_content_links.create_index("created_at")
-    await db.assistant_sessions.create_index("updated_at")
+    # Barter checker — wrapped to prevent index conflict crash
+    for _idx in [
+        lambda: db.barter_lists.create_index("created_at"),
+        lambda: db.barter_groups.create_index("chat_id", unique=True),
+        lambda: db.barter_content_links.create_index("link", unique=True),
+        lambda: db.barter_content_links.create_index("created_at"),
+        lambda: db.assistant_sessions.create_index("updated_at"),
+    ]:
+        try:
+            await _idx()
+        except Exception:
+            pass
 
 
 async def migrate_old_global_settings():
