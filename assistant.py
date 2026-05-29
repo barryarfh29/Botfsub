@@ -250,6 +250,9 @@ class BarterChecker:
                     break
 
     async def is_logged_in(self) -> bool:
+        # Kalau listener aktif, pasti sudah login
+        if self.client and self._running:
+            return True
         session_string = await self._get_session_string()
         if not session_string:
             return False
