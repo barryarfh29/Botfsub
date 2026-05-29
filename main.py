@@ -4243,6 +4243,100 @@ async def assistant_barter_history(_: bool = Depends(require_admin), __=Depends(
     return {"lists": [serialize_doc(doc) for doc in docs]}
 
 
+# =========================
+# ASSISTANT EXTRA ACCOUNTS (Multi-Account Rotation)
+# =========================
+
+@app.get("/api/assistant/extra/accounts")
+async def assistant_extra_accounts(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """List semua extra account untuk rotation."""
+    if not barter_checker:
+        return {"accounts": [], "message": "Assistant belum dikonfigurasi."}
+    docs = await barter_checker.get_extra_sessions()
+    accounts = []
+    for doc in docs:
+        accounts.append({
+            "session_id": str(doc.get("_id", "")),
+            "phone": doc.get("phone", ""),
+            "updated_at": doc.get("updated_at", ""),
+        })
+    return {"accounts": accounts, "total": len(accounts)}
+
+
+@app.post("/api/assistant/extra/send-code")
+async def assistant_extra_send_code(payload: AssistantSendCodeRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Kirim kode login untuk extra account."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    # Gunakan temp client terpisah untuk extra account
+    from telethon import TelegramClient
+    from telethon.sessions import StringSession
+    client = TelegramClient(StringSession(), TELEGRAM_API_ID, TELEGRAM_API_HASH)
+    await client.connect()
+    try:
+        result = await client.send_code_request(payload.phone)
+        # Simpan temp client di memory untuk verify nanti
+        if not hasattr(barter_checker, "_extra_temp_clients"):
+            barter_checker._extra_temp_clients = {}
+        barter_checker._extra_temp_clients[payload.phone] = {
+            "client": client,
+            "phone_code_hash": result.phone_code_hash,
+        }
+        return {"ok": True, "phone_code_hash": result.phone_code_hash}
+    except Exception as exc:
+        await client.disconnect()
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/assistant/extra/verify-code")
+async def assistant_extra_verify_code(payload: AssistantVerifyCodeRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Verifikasi kode dan simpan extra account."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    temp_data = getattr(barter_checker, "_extra_temp_clients", {}).get(payload.phone)
+    if not temp_data:
+        raise HTTPException(status_code=400, detail="Kirim kode dulu untuk nomor ini.")
+    client = temp_data["client"]
+    phone_code_hash = payload.phone_code_hash or temp_data["phone_code_hash"]
+    try:
+        await client.sign_in(payload.phone, payload.code, phone_code_hash=phone_code_hash)
+    except Exception as exc:
+        err = str(exc).lower()
+        if "two" in err or "2fa" in err or "password" in err:
+            if payload.password:
+                try:
+                    await client.sign_in(password=payload.password)
+                except Exception as exc2:
+                    await client.disconnect()
+                    raise HTTPException(status_code=400, detail=f"Password 2FA salah: {exc2}")
+            else:
+                return {"ok": False, "error": "Akun memiliki 2FA. Masukkan password.", "need_2fa": True}
+        else:
+            await client.disconnect()
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    session_string = client.session.save()
+    await client.disconnect()
+    # Simpan ke MongoDB
+    result = await barter_checker.add_extra_session(session_string, payload.phone)
+    # Cleanup temp
+    barter_checker._extra_temp_clients.pop(payload.phone, None)
+    # Reload extra clients
+    await barter_checker._init_extra_clients()
+    return result
+
+
+@app.delete("/api/assistant/extra/accounts/{session_id}")
+async def assistant_extra_delete(session_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus extra account."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    await db.assistant_sessions.delete_one({"_id": session_id})
+    # Reload extra clients
+    await barter_checker._init_extra_clients()
+    return {"ok": True, "message": f"Account {session_id} dihapus."}
+
+
 async def _barter_scheduler():
     """Background scheduler: recheck setiap BARTER_RECHECK_INTERVAL detik + rekap jam BARTER_CHECK_HOUR:BARTER_CHECK_MINUTE WIB."""
     while True:
