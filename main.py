@@ -1402,6 +1402,8 @@ async def ensure_indexes():
     await db.barter_lists.create_index([("chat_id", 1), ("date", 1)], unique=True)
     await db.barter_lists.create_index("created_at")
     await db.barter_groups.create_index("chat_id", unique=True)
+    await db.barter_content_links.create_index("link", unique=True)
+    await db.barter_content_links.create_index("created_at")
     await db.assistant_sessions.create_index("updated_at")
 
 
@@ -4166,15 +4168,35 @@ async def assistant_get_groups(_: bool = Depends(require_admin), __=Depends(requ
 
 @app.post("/api/assistant/groups")
 async def assistant_add_group(request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Tambah group yang dimonitor."""
+    """Tambah group. type='list' untuk list barter, type='content' untuk link konten."""
     if not barter_checker:
         raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
     body = await request.json()
     chat_id = int(body.get("chat_id") or 0)
     title = str(body.get("title") or "")
+    group_type = str(body.get("type") or "list").strip()
+    if group_type not in ("list", "content"):
+        group_type = "list"
     if not chat_id:
         raise HTTPException(status_code=400, detail="chat_id wajib diisi.")
-    return await barter_checker.add_monitored_group(chat_id, title)
+    return await barter_checker.add_monitored_group(chat_id, title, group_type)
+
+
+@app.get("/api/assistant/content-links")
+async def assistant_get_content_links(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """List link konten yang disimpan dari group konten."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    links = await barter_checker.get_content_links()
+    return {"links": links, "count": len(links)}
+
+
+@app.delete("/api/assistant/content-links")
+async def assistant_clear_content_links(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus semua link konten."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    return await barter_checker.clear_content_links()
 
 
 @app.delete("/api/assistant/groups/{chat_id}")

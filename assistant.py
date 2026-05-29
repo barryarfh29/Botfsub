@@ -37,7 +37,7 @@ from telethon.tl.types import PeerChannel, PeerChat
 logger = logging.getLogger("assistant")
 
 JOIN_DELAY_SECONDS = 3.0
-SCAN_MESSAGE_LIMIT = 50
+SCAN_MESSAGE_LIMIT = 200  # Scan lebih banyak agar konten lama juga terscan
 APP_TZ = ZoneInfo("Asia/Jakarta")
 
 
@@ -265,23 +265,55 @@ class BarterChecker:
         return {"ok": True, "message": "Assistant logged out."}
 
     async def get_monitored_groups(self) -> List[int]:
-        """Ambil list group ID yang dimonitor dari MongoDB."""
-        docs = await self.db.barter_groups.find({}).to_list(length=100)
+        """Ambil list group ID yang dimonitor untuk list barter."""
+        docs = await self.db.barter_groups.find({"type": {"$ne": "content"}}).to_list(length=100)
         return [int(doc["chat_id"]) for doc in docs if doc.get("chat_id")]
 
-    async def add_monitored_group(self, chat_id: int, title: str = "") -> Dict[str, Any]:
+    async def get_content_groups(self) -> List[int]:
+        """Ambil list group ID khusus admin kirim link konten."""
+        docs = await self.db.barter_groups.find({"type": "content"}).to_list(length=100)
+        return [int(doc["chat_id"]) for doc in docs if doc.get("chat_id")]
+
+    async def add_monitored_group(self, chat_id: int, title: str = "", group_type: str = "list") -> Dict[str, Any]:
+        """Tambah group. type='list' untuk list barter, type='content' untuk link konten."""
         await self.db.barter_groups.update_one(
             {"chat_id": chat_id},
-            {"$set": {"chat_id": chat_id, "title": title,
+            {"$set": {"chat_id": chat_id, "title": title, "type": group_type,
                       "updated_at": datetime.now(timezone.utc)},
              "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
             upsert=True,
         )
-        return {"ok": True, "message": f"Group {chat_id} ditambahkan."}
+        label = "Group List Barter" if group_type == "list" else "Group Konten"
+        return {"ok": True, "message": f"{label} {chat_id} ditambahkan."}
 
     async def remove_monitored_group(self, chat_id: int) -> Dict[str, Any]:
         await self.db.barter_groups.delete_one({"chat_id": chat_id})
         return {"ok": True, "message": f"Group {chat_id} dihapus."}
+
+    async def save_content_links(self, chat_id: int, links: List[str]):
+        """Simpan link konten yang dikirim admin di group konten."""
+        if not links:
+            return
+        for link in links:
+            await self.db.barter_content_links.update_one(
+                {"link": link},
+                {"$set": {
+                    "link": link,
+                    "chat_id": chat_id,
+                    "updated_at": datetime.now(timezone.utc),
+                }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+
+    async def get_content_links(self) -> List[str]:
+        """Ambil semua link konten yang harus dicari di channel barter."""
+        docs = await self.db.barter_content_links.find({}).sort("created_at", -1).limit(100).to_list(length=100)
+        return [doc["link"] for doc in docs if doc.get("link")]
+
+    async def clear_content_links(self) -> Dict[str, Any]:
+        """Hapus semua link konten."""
+        result = await self.db.barter_content_links.delete_many({})
+        return {"ok": True, "deleted": result.deleted_count}
 
     async def get_bot_usernames(self) -> List[str]:
         """Ambil semua username bot dari panel."""
@@ -324,44 +356,53 @@ class BarterChecker:
             return {"ok": False, "error": str(exc)[:100]}
 
     async def scan_channel(self, client: TelegramClient, slot: Dict[str, Any],
-                           bot_usernames: List[str]) -> Dict[str, Any]:
-        """Scan 50 pesan terakhir di channel, cari link bot kita."""
+                           bot_usernames: List[str],
+                           content_links: Optional[List[str]] = None) -> Dict[str, Any]:
+        """Scan pesan di channel, cari link bot atau exact link dari group konten."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
         try:
+            entity = None
             if public_username:
                 entity = await client.get_entity(public_username)
-            else:
-                # Untuk private channel, coba get dari dialogs
-                entity = None
-                async for dialog in client.iter_dialogs(limit=300):
-                    # Tidak ada cara pasti match invite hash ke entity
-                    # Kita rely pada fact bahwa kita baru saja join
-                    pass
-                # Fallback: coba join lagi (akan return entity)
-                if invite_hash:
-                    try:
-                        result = await client(ImportChatInviteRequest(invite_hash))
-                        if hasattr(result, "chats") and result.chats:
-                            entity = result.chats[0]
-                    except UserAlreadyParticipantError:
-                        # Sudah join, ambil dari recent dialogs
-                        async for dialog in client.iter_dialogs(limit=50):
-                            entity = dialog.entity
+            elif invite_hash:
+                # Untuk private channel: setelah join, ambil entity dari checkJoinResult
+                # atau coba resolve via invite hash
+                try:
+                    result = await client(ImportChatInviteRequest(invite_hash))
+                    if hasattr(result, "chats") and result.chats:
+                        entity = result.chats[0]
+                except UserAlreadyParticipantError:
+                    # Sudah join — cari dari dialogs terbaru
+                    await asyncio.sleep(1)
+                    async for dialog in client.iter_dialogs(limit=100):
+                        # Ambil channel/supergroup terbaru yang baru di-join
+                        ent = dialog.entity
+                        if hasattr(ent, "megagroup") or hasattr(ent, "broadcast"):
+                            entity = ent
                             break
-                    except Exception:
-                        pass
-                if not entity:
-                    return {"ok": False, "found": False, "error": "Gagal resolve channel"}
+                except Exception:
+                    pass
 
-            # Build patterns untuk cari link bot
-            bot_patterns = []
+            if not entity:
+                return {"ok": False, "found": False, "error": "Gagal resolve channel"}
+
+            # Build patterns: exact content links + bot username patterns
+            search_patterns = []
+
+            # Exact link dari group konten (prioritas utama)
+            if content_links:
+                for link in content_links:
+                    escaped = re.escape(link.strip())
+                    search_patterns.append(re.compile(escaped, re.IGNORECASE))
+
+            # Fallback: bot username patterns
             for username in bot_usernames:
-                bot_patterns.append(re.compile(
+                search_patterns.append(re.compile(
                     rf"(?:https?://)?t\.me/{re.escape(username)}(?:\?start=\S+)?",
                     re.IGNORECASE,
                 ))
-                bot_patterns.append(re.compile(
+                search_patterns.append(re.compile(
                     rf"@{re.escape(username)}\b", re.IGNORECASE,
                 ))
 
@@ -370,7 +411,7 @@ class BarterChecker:
                 text = message.text or message.message or ""
                 if not text:
                     continue
-                for pattern in bot_patterns:
+                for pattern in search_patterns:
                     if pattern.search(text):
                         post_time = message.date
                         if post_time and post_time.tzinfo is None:
@@ -406,6 +447,9 @@ class BarterChecker:
         if not client:
             return [{"error": "Assistant belum login."}]
 
+        # Ambil link konten spesifik dari group konten
+        content_links = await self.get_content_links()
+
         results: List[Dict[str, Any]] = []
         try:
             for section in sections:
@@ -433,7 +477,7 @@ class BarterChecker:
                         continue
 
                     await asyncio.sleep(1)
-                    scan = await self.scan_channel(client, slot, bot_usernames)
+                    scan = await self.scan_channel(client, slot, bot_usernames, content_links)
 
                     if scan.get("found"):
                         section_result["slots"].append({
@@ -512,13 +556,29 @@ class BarterChecker:
         return header + "\n".join(body_parts) + summary
 
     async def _handle_group_message(self, event):
-        """Handler: detect list barter di group yang dimonitor."""
+        """Handler: detect list barter atau link konten di group yang dimonitor."""
         try:
             text = event.message.text or event.message.message or ""
-            if not text or not is_barter_list_message(text):
+            if not text:
                 return
 
             chat_id = event.chat_id
+
+            # Cek apakah ini group konten — simpan link yang dikirim
+            content_groups = await self.get_content_groups()
+            if chat_id in content_groups or -chat_id in content_groups:
+                # Extract semua link t.me dari pesan
+                link_pattern = re.compile(r"https?://t\.me/[^\s]+", re.IGNORECASE)
+                links = link_pattern.findall(text)
+                if links:
+                    await self.save_content_links(chat_id, links)
+                    logger.info("Content links saved from group %s: %d links", chat_id, len(links))
+                return
+
+            # Cek apakah ini group list barter
+            if not is_barter_list_message(text):
+                return
+
             monitored = await self.get_monitored_groups()
             if chat_id not in monitored and -chat_id not in monitored:
                 return
