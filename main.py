@@ -4174,8 +4174,8 @@ async def assistant_reset(_: bool = Depends(require_admin), __=Depends(require_d
     today = now_app_tz().strftime("%Y-%m-%d")
     # Hapus semua barter_lists hari ini
     deleted = await db.barter_lists.delete_many({"date": today})
-    # Hapus flag rekap hari ini (agar rekap bisa jalan ulang)
-    await db.barter_recap_flags.delete_one({"_id": today})
+    # Hapus SEMUA flag rekap (bukan hanya hari ini, untuk menghindari edge case timezone)
+    await db.barter_recap_flags.delete_many({})
     # Clear join cache dan flood cache
     barter_checker._joined_channels.clear()
     barter_checker._flooded_until.clear()
