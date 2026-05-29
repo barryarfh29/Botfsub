@@ -169,6 +169,8 @@ class BarterChecker:
         self._phone_code_hash: Optional[str] = None
         self._temp_client: Optional[TelegramClient] = None
         self._temp_phone: Optional[str] = None
+        # Cache channel yang sudah di-join: key = invite_hash atau username, value = entity
+        self._joined_channels: Dict[str, Any] = {}
 
     async def _get_session_string(self) -> Optional[str]:
         doc = await self.db.assistant_sessions.find_one({"_id": "active"})
@@ -334,22 +336,33 @@ class BarterChecker:
         return usernames
 
     async def join_channel(self, client: TelegramClient, slot: Dict[str, Any]) -> Dict[str, Any]:
-        """Join channel hanya kalau belum member. Kalau sudah, skip."""
+        """Join channel hanya kalau belum member. Kalau sudah pernah join, pakai cache."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
+        cache_key = invite_hash or public_username
+        
+        # Cek cache dulu — kalau sudah pernah join, langsung return entity
+        if cache_key and cache_key in self._joined_channels:
+            entity = self._joined_channels[cache_key]
+            if entity:
+                return {"ok": True, "entity": entity}
+
         try:
             if public_username:
                 # Public channel: cek dulu apakah sudah bisa akses
                 try:
                     entity = await client.get_entity(public_username)
+                    self._joined_channels[cache_key] = entity
                     return {"ok": True, "entity": entity}
                 except Exception:
                     try:
                         await client(JoinChannelRequest(public_username))
                         entity = await client.get_entity(public_username)
+                        self._joined_channels[cache_key] = entity
                         return {"ok": True, "entity": entity}
                     except UserAlreadyParticipantError:
                         entity = await client.get_entity(public_username)
+                        self._joined_channels[cache_key] = entity
                         return {"ok": True, "entity": entity}
             elif invite_hash:
                 # Private channel: cek dulu pakai CheckChatInvite (tidak trigger flood)
@@ -358,6 +371,7 @@ class BarterChecker:
                     invite_info = await client(CheckChatInviteRequest(invite_hash))
                     # Kalau sudah join, invite_info.chat ada dan bisa langsung dipakai
                     if hasattr(invite_info, "chat") and invite_info.chat:
+                        self._joined_channels[cache_key] = invite_info.chat
                         return {"ok": True, "entity": invite_info.chat}
                 except Exception:
                     pass
@@ -366,11 +380,14 @@ class BarterChecker:
                 try:
                     result = await client(ImportChatInviteRequest(invite_hash))
                     if hasattr(result, "chats") and result.chats:
+                        self._joined_channels[cache_key] = result.chats[0]
                         return {"ok": True, "entity": result.chats[0]}
                     return {"ok": True, "entity": None}
                 except UserAlreadyParticipantError:
                     # Sudah join tapi CheckChatInvite gagal — resolve dari dialogs
                     entity = await self._resolve_private_entity(client, invite_hash)
+                    if entity:
+                        self._joined_channels[cache_key] = entity
                     return {"ok": True, "entity": entity}
             else:
                 return {"ok": False, "error": "Tidak ada link valid"}
