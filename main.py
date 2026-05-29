@@ -4172,18 +4172,17 @@ async def assistant_reset(_: bool = Depends(require_admin), __=Depends(require_d
     if not barter_checker:
         raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
     today = now_app_tz().strftime("%Y-%m-%d")
-    # Stop semua monitoring hari ini
-    result = await db.barter_lists.update_many(
-        {"date": today, "monitoring": True},
-        {"$set": {"monitoring": False}},
-    )
+    # Hapus semua barter_lists hari ini
+    deleted = await db.barter_lists.delete_many({"date": today})
+    # Hapus flag rekap hari ini (agar rekap bisa jalan ulang)
+    await db.barter_recap_flags.delete_one({"_id": today})
     # Clear join cache dan flood cache
     barter_checker._joined_channels.clear()
     barter_checker._flooded_until.clear()
     return {
         "ok": True,
-        "message": "Reset berhasil. Semua monitoring dihentikan, cache dibersihkan.",
-        "stopped_monitors": result.modified_count,
+        "message": "Reset berhasil. Data hari ini dihapus, flag rekap direset, cache dibersihkan.",
+        "deleted_lists": deleted.deleted_count,
     }
 
 
