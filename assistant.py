@@ -534,6 +534,26 @@ class BarterChecker:
             if not sections:
                 return
 
+            # Hitung total slot yang akan dicek
+            total_slots = sum(len(s.get("slots", [])) for s in sections)
+            passed_slots = sum(
+                1 for s in sections for slot in s.get("slots", [])
+                if slot_already_passed(slot["hour_start"], slot["hour_end"])
+            )
+
+            # Kirim pesan "sedang mengecek" ke group
+            checking_client = await self.get_client()
+            checking_msg = None
+            if checking_client:
+                try:
+                    checking_msg = await checking_client.send_message(
+                        chat_id,
+                        f"⏳ <b>Mengecek {passed_slots} dari {total_slots} slot barter...</b>\nMohon tunggu, sedang join & scan channel.",
+                        parse_mode="html",
+                    )
+                finally:
+                    await checking_client.disconnect()
+
             # Simpan list
             await self.db.barter_lists.update_one(
                 {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d")},
@@ -550,10 +570,13 @@ class BarterChecker:
             results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=True)
             report = self.format_report(results, mode="realtime")
 
-            # Kirim laporan ke group via userbot
+            # Hapus pesan "sedang mengecek" lalu kirim laporan
             client = await self.get_client()
             if client:
                 try:
+                    if checking_msg:
+                        with suppress(Exception):
+                            await client.delete_messages(chat_id, [checking_msg.id])
                     if len(report) <= 4000:
                         await client.send_message(chat_id, report, parse_mode="html")
                     else:
