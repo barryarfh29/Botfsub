@@ -4166,6 +4166,27 @@ async def assistant_logout(_: bool = Depends(require_admin), __=Depends(require_
     return await barter_checker.logout()
 
 
+@app.post("/api/assistant/reset")
+async def assistant_reset(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Stop semua monitoring, hapus data hari ini, reset cache. Fresh start."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    today = now_app_tz().strftime("%Y-%m-%d")
+    # Stop semua monitoring hari ini
+    result = await db.barter_lists.update_many(
+        {"date": today, "monitoring": True},
+        {"$set": {"monitoring": False}},
+    )
+    # Clear join cache dan flood cache
+    barter_checker._joined_channels.clear()
+    barter_checker._flooded_until.clear()
+    return {
+        "ok": True,
+        "message": "Reset berhasil. Semua monitoring dihentikan, cache dibersihkan.",
+        "stopped_monitors": result.modified_count,
+    }
+
+
 @app.get("/api/assistant/groups")
 async def assistant_get_groups(_: bool = Depends(require_admin), __=Depends(require_db)):
     """List group yang dimonitor untuk barter."""
