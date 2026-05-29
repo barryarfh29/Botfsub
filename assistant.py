@@ -244,6 +244,10 @@ class BarterChecker:
         return {"ok": True, "message": "Login berhasil. Assistant aktif."}
 
     async def get_client(self) -> Optional[TelegramClient]:
+        """Get a Telegram client. Reuse listener client if active, otherwise create new."""
+        if self.client and self._running:
+            # Listener aktif — gunakan client yang sama, jangan buat koneksi baru
+            return self.client
         session_string = await self._get_session_string()
         if not session_string:
             return None
@@ -253,6 +257,10 @@ class BarterChecker:
             await client.disconnect()
             return None
         return client
+
+    def _is_shared_client(self, client: Optional[TelegramClient]) -> bool:
+        """Check if client is the shared listener client (should NOT be disconnected)."""
+        return client is not None and client is self.client
 
     async def logout(self) -> Dict[str, Any]:
         await self.stop_listener()
@@ -491,6 +499,7 @@ class BarterChecker:
 
         # Ambil link konten spesifik dari group konten
         content_links = await self.get_content_links()
+        shared = self._is_shared_client(client)
 
         results: List[Dict[str, Any]] = []
         try:
@@ -545,7 +554,8 @@ class BarterChecker:
                     await asyncio.sleep(JOIN_DELAY_SECONDS)
                 results.append(section_result)
         finally:
-            await client.disconnect()
+            if not shared:
+                await client.disconnect()
         return results
 
     def format_report(self, results: List[Dict[str, Any]], mode: str = "realtime") -> str:
@@ -879,6 +889,7 @@ class BarterChecker:
 
             client = await self.get_client()
             if client:
+                shared = self._is_shared_client(client)
                 try:
                     if len(report) <= 4000:
                         await client.send_message(int(chat_id), report, parse_mode="html")
@@ -906,7 +917,8 @@ class BarterChecker:
                             )
                             await client.send_message(int(chat_id), tag_msg, parse_mode="html")
                 finally:
-                    await client.disconnect()
+                    if not shared:
+                        await client.disconnect()
             await asyncio.sleep(2)
 
     async def run_periodic_recheck(self):
@@ -944,6 +956,7 @@ class BarterChecker:
             # Edit pesan laporan
             client = await self.get_client()
             if client:
+                shared = self._is_shared_client(client)
                 try:
                     if len(report) <= 4000:
                         with suppress(Exception):
@@ -951,7 +964,8 @@ class BarterChecker:
                 except Exception:
                     pass
                 finally:
-                    await client.disconnect()
+                    if not shared:
+                        await client.disconnect()
 
             # Update results di DB
             await self.db.barter_lists.update_one(
