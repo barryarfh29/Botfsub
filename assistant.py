@@ -14,6 +14,7 @@ Cukup daftarkan group ID dari website.
 
 import asyncio
 import logging
+import os
 import re
 import time
 from contextlib import suppress
@@ -36,7 +37,8 @@ from telethon.tl.types import PeerChannel, PeerChat
 
 logger = logging.getLogger("assistant")
 
-JOIN_DELAY_SECONDS = 3.0
+JOIN_DELAY_SECONDS = float(os.getenv("BARTER_JOIN_DELAY", "5.0") or "5.0")
+FLOOD_WAIT_THRESHOLD = int(os.getenv("BARTER_FLOOD_THRESHOLD", "120") or "120")  # Tunggu otomatis kalau flood <= ini (detik)
 SCAN_MESSAGE_LIMIT = 200  # Scan lebih banyak agar konten lama juga terscan
 APP_TZ = ZoneInfo("Asia/Jakarta")
 
@@ -171,6 +173,9 @@ class BarterChecker:
         self._temp_phone: Optional[str] = None
         # Cache channel yang sudah di-join: key = invite_hash atau username, value = entity
         self._joined_channels: Dict[str, Any] = {}
+        # Multi-account: extra clients untuk rotate saat flood
+        self._extra_clients: List[TelegramClient] = []
+        self._flooded_until: Dict[int, float] = {}  # client_index -> timestamp flood habis
 
     async def _get_session_string(self) -> Optional[str]:
         doc = await self.db.assistant_sessions.find_one({"_id": "active"})
@@ -183,6 +188,66 @@ class BarterChecker:
                       "updated_at": datetime.now(timezone.utc)}},
             upsert=True,
         )
+
+    async def get_extra_sessions(self) -> List[Dict[str, Any]]:
+        """Ambil semua extra session untuk multi-account rotation."""
+        docs = await self.db.assistant_sessions.find({"_id": {"$ne": "active"}}).to_list(length=10)
+        return docs
+
+    async def add_extra_session(self, session_string: str, phone: str = "") -> Dict[str, Any]:
+        """Tambah extra account untuk rotation."""
+        session_id = f"extra_{phone or int(time.time())}"
+        await self.db.assistant_sessions.update_one(
+            {"_id": session_id},
+            {"$set": {"session_string": session_string, "phone": phone,
+                      "updated_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        return {"ok": True, "message": f"Extra account {phone} ditambahkan.", "session_id": session_id}
+
+    async def _init_extra_clients(self):
+        """Initialize extra clients dari MongoDB untuk rotation."""
+        self._extra_clients = []
+        extra_sessions = await self.get_extra_sessions()
+        for doc in extra_sessions:
+            ss = doc.get("session_string")
+            if not ss:
+                continue
+            try:
+                client = TelegramClient(StringSession(ss), self.api_id, self.api_hash)
+                await client.connect()
+                if await client.is_user_authorized():
+                    self._extra_clients.append(client)
+                else:
+                    await client.disconnect()
+            except Exception:
+                continue
+        if self._extra_clients:
+            logger.info("Loaded %d extra accounts for rotation.", len(self._extra_clients))
+
+    def _get_available_client(self) -> Optional[TelegramClient]:
+        """Get client yang tidak sedang flood. Prioritas: self.client, lalu extra."""
+        now_ts = time.time()
+        # Cek main client
+        if self.client and self._flooded_until.get(0, 0) <= now_ts:
+            return self.client
+        # Cek extra clients
+        for i, client in enumerate(self._extra_clients, start=1):
+            if self._flooded_until.get(i, 0) <= now_ts:
+                return client
+        # Semua flood — return main client (akan kena flood tapi at least ada fallback)
+        return self.client
+
+    def _mark_flooded(self, client: TelegramClient, seconds: int):
+        """Tandai client sebagai flooded."""
+        now_ts = time.time()
+        if client is self.client:
+            self._flooded_until[0] = now_ts + seconds
+        else:
+            for i, c in enumerate(self._extra_clients, start=1):
+                if c is client:
+                    self._flooded_until[i] = now_ts + seconds
+                    break
 
     async def is_logged_in(self) -> bool:
         session_string = await self._get_session_string()
@@ -336,7 +401,8 @@ class BarterChecker:
         return usernames
 
     async def join_channel(self, client: TelegramClient, slot: Dict[str, Any]) -> Dict[str, Any]:
-        """Join channel hanya kalau belum member. Kalau sudah pernah join, pakai cache."""
+        """Join channel hanya kalau belum member. Kalau sudah pernah join, pakai cache.
+        Kalau flood, rotate ke akun lain atau tunggu otomatis."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
         cache_key = invite_hash or public_username
@@ -347,48 +413,59 @@ class BarterChecker:
             if entity:
                 return {"ok": True, "entity": entity}
 
+        # Pilih client yang tidak flood
+        active_client = self._get_available_client() or client
+
         try:
             if public_username:
                 # Public channel: cek dulu apakah sudah bisa akses
                 try:
-                    entity = await client.get_entity(public_username)
+                    entity = await active_client.get_entity(public_username)
                     self._joined_channels[cache_key] = entity
                     return {"ok": True, "entity": entity}
+                except FloodWaitError as exc:
+                    return await self._handle_flood_join(active_client, slot, exc)
                 except Exception:
                     try:
-                        await client(JoinChannelRequest(public_username))
-                        entity = await client.get_entity(public_username)
+                        await active_client(JoinChannelRequest(public_username))
+                        entity = await active_client.get_entity(public_username)
                         self._joined_channels[cache_key] = entity
                         return {"ok": True, "entity": entity}
                     except UserAlreadyParticipantError:
-                        entity = await client.get_entity(public_username)
+                        entity = await active_client.get_entity(public_username)
                         self._joined_channels[cache_key] = entity
                         return {"ok": True, "entity": entity}
+                    except FloodWaitError as exc:
+                        return await self._handle_flood_join(active_client, slot, exc)
             elif invite_hash:
                 # Private channel: cek dulu pakai CheckChatInvite (tidak trigger flood)
                 from telethon.tl.functions.messages import CheckChatInviteRequest
                 try:
-                    invite_info = await client(CheckChatInviteRequest(invite_hash))
+                    invite_info = await active_client(CheckChatInviteRequest(invite_hash))
                     # Kalau sudah join, invite_info.chat ada dan bisa langsung dipakai
                     if hasattr(invite_info, "chat") and invite_info.chat:
                         self._joined_channels[cache_key] = invite_info.chat
                         return {"ok": True, "entity": invite_info.chat}
+                except FloodWaitError as exc:
+                    return await self._handle_flood_join(active_client, slot, exc)
                 except Exception:
                     pass
 
                 # Belum join — coba import (ini yang bisa trigger flood)
                 try:
-                    result = await client(ImportChatInviteRequest(invite_hash))
+                    result = await active_client(ImportChatInviteRequest(invite_hash))
                     if hasattr(result, "chats") and result.chats:
                         self._joined_channels[cache_key] = result.chats[0]
                         return {"ok": True, "entity": result.chats[0]}
                     return {"ok": True, "entity": None}
                 except UserAlreadyParticipantError:
                     # Sudah join tapi CheckChatInvite gagal — resolve dari dialogs
-                    entity = await self._resolve_private_entity(client, invite_hash)
+                    entity = await self._resolve_private_entity(active_client, invite_hash)
                     if entity:
                         self._joined_channels[cache_key] = entity
                     return {"ok": True, "entity": entity}
+                except FloodWaitError as exc:
+                    return await self._handle_flood_join(active_client, slot, exc)
             else:
                 return {"ok": False, "error": "Tidak ada link valid"}
         except InviteHashExpiredError:
@@ -398,12 +475,31 @@ class BarterChecker:
         except ChannelPrivateError:
             return {"ok": False, "error": "Channel private/banned"}
         except FloodWaitError as exc:
-            if exc.seconds <= 30:
-                await asyncio.sleep(exc.seconds + 1)
-                return await self.join_channel(client, slot)
-            return {"ok": False, "error": f"Flood wait {exc.seconds}s"}
+            return await self._handle_flood_join(active_client, slot, exc)
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:100]}
+
+    async def _handle_flood_join(self, flooded_client: TelegramClient,
+                                  slot: Dict[str, Any], exc: FloodWaitError) -> Dict[str, Any]:
+        """Handle flood: rotate ke akun lain, atau tunggu kalau di bawah threshold."""
+        seconds = exc.seconds
+        self._mark_flooded(flooded_client, seconds)
+
+        # Coba rotate ke akun lain yang tidak flood
+        alt_client = self._get_available_client()
+        if alt_client and alt_client is not flooded_client:
+            logger.info("Flood %ds on account, rotating to another account...", seconds)
+            await asyncio.sleep(2)
+            return await self.join_channel(alt_client, slot)
+
+        # Tidak ada akun lain — tunggu kalau di bawah threshold
+        if seconds <= FLOOD_WAIT_THRESHOLD:
+            logger.info("Flood wait %ds (under threshold %ds), waiting...", seconds, FLOOD_WAIT_THRESHOLD)
+            await asyncio.sleep(seconds + 1)
+            return await self.join_channel(flooded_client, slot)
+
+        # Flood terlalu lama — report error
+        return {"ok": False, "error": f"Flood wait {seconds}s"}
 
     async def _resolve_private_entity(self, client: TelegramClient, invite_hash: str):
         """Resolve entity private channel dari dialogs setelah sudah join."""
@@ -837,6 +933,8 @@ class BarterChecker:
 
         self._running = True
         self._listener_task = asyncio.create_task(self._run_listener(session_string))
+        # Init extra clients untuk multi-account rotation
+        await self._init_extra_clients()
         logger.info("Assistant listener started.")
 
     async def _run_listener(self, session_string: str):
@@ -879,6 +977,11 @@ class BarterChecker:
             with suppress(Exception):
                 await self.client.disconnect()
             self.client = None
+        # Disconnect extra clients
+        for client in self._extra_clients:
+            with suppress(Exception):
+                await client.disconnect()
+        self._extra_clients = []
         self._running = False
         logger.info("Assistant listener stopped.")
 
