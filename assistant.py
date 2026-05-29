@@ -333,13 +333,11 @@ class BarterChecker:
         public_username = slot.get("public_username")
         try:
             if public_username:
-                # Cek dulu apakah sudah join
+                # Public channel: cek dulu apakah sudah bisa akses
                 try:
                     entity = await client.get_entity(public_username)
-                    # Kalau berhasil get_entity, berarti sudah bisa akses (sudah join)
                     return {"ok": True, "entity": entity}
                 except Exception:
-                    # Belum join, coba join
                     try:
                         await client(JoinChannelRequest(public_username))
                         entity = await client.get_entity(public_username)
@@ -348,15 +346,26 @@ class BarterChecker:
                         entity = await client.get_entity(public_username)
                         return {"ok": True, "entity": entity}
             elif invite_hash:
-                # Private channel: coba import invite
+                # Private channel: cek dulu pakai CheckChatInvite (tidak trigger flood)
+                from telethon.tl.functions.messages import CheckChatInviteRequest
+                try:
+                    invite_info = await client(CheckChatInviteRequest(invite_hash))
+                    # Kalau sudah join, invite_info.chat ada dan bisa langsung dipakai
+                    if hasattr(invite_info, "chat") and invite_info.chat:
+                        return {"ok": True, "entity": invite_info.chat}
+                except Exception:
+                    pass
+
+                # Belum join — coba import (ini yang bisa trigger flood)
                 try:
                     result = await client(ImportChatInviteRequest(invite_hash))
                     if hasattr(result, "chats") and result.chats:
                         return {"ok": True, "entity": result.chats[0]}
                     return {"ok": True, "entity": None}
                 except UserAlreadyParticipantError:
-                    # Sudah join — entity harus dicari dari dialogs
-                    return {"ok": True, "entity": None, "already_joined": True}
+                    # Sudah join tapi CheckChatInvite gagal — resolve dari dialogs
+                    entity = await self._resolve_private_entity(client, invite_hash)
+                    return {"ok": True, "entity": entity}
             else:
                 return {"ok": False, "error": "Tidak ada link valid"}
         except InviteHashExpiredError:
@@ -366,7 +375,6 @@ class BarterChecker:
         except ChannelPrivateError:
             return {"ok": False, "error": "Channel private/banned"}
         except FloodWaitError as exc:
-            # Kalau flood, tunggu dan retry sekali
             if exc.seconds <= 30:
                 await asyncio.sleep(exc.seconds + 1)
                 return await self.join_channel(client, slot)
@@ -555,9 +563,15 @@ class BarterChecker:
                 body_parts.append(f"❌ Error: {section['error']}\n")
                 continue
 
-            sec_header = f"📢 <b>{section.get('channel_name', '')}</b>\n"
-            if section.get("channel_link"):
-                sec_header += f"    {section['channel_link']}\n"
+            # Hanya tampilkan header section kalau ada nama channel yang jelas (bukan link slot)
+            ch_name = section.get("channel_name", "").strip()
+            ch_link = section.get("channel_link", "").strip()
+            sec_header = ""
+            if ch_name and ch_name != "Barter" and not ch_name.startswith("02") and not ch_name.startswith("0"):
+                sec_header = f"📢 <b>{ch_name}</b>\n"
+                if ch_link:
+                    sec_header += f"    {ch_link}\n"
+                sec_header += "\n"
 
             slot_lines: List[str] = []
             for slot in section.get("slots", []):
