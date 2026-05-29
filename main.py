@@ -4179,9 +4179,16 @@ async def assistant_reset(_: bool = Depends(require_admin), __=Depends(require_d
     # Clear join cache dan flood cache
     barter_checker._joined_channels.clear()
     barter_checker._flooded_until.clear()
+    # Restart scheduler agar tidak stuck di "tunggu besok"
+    global _barter_scheduler_task
+    if _barter_scheduler_task:
+        _barter_scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _barter_scheduler_task
+    _barter_scheduler_task = asyncio.create_task(_barter_scheduler())
     return {
         "ok": True,
-        "message": "Reset berhasil. Data hari ini dihapus, flag rekap direset, cache dibersihkan.",
+        "message": "Reset berhasil. Data hari ini dihapus, flag rekap direset, cache dibersihkan, scheduler di-restart.",
         "deleted_lists": deleted.deleted_count,
     }
 
