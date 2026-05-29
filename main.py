@@ -27,6 +27,8 @@ from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
 from pymongo.errors import DuplicateKeyError
 
+from assistant import BarterChecker, is_barter_list_message, parse_barter_sections
+
 # v75: clean production logs.
 # Default ERROR agar EasyPanel hanya menampilkan error penting.
 # Aktivitas normal seperti /start, generate link, webhook set, dan background storage
@@ -129,6 +131,14 @@ if not MONGO_URI:
 
 mongo_client = AsyncIOMotorClient(MONGO_URI) if MONGO_URI else None
 db = mongo_client[MONGO_DB_NAME] if mongo_client is not None else None
+
+# Telegram User API untuk assistant/checker
+TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
+TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
+BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rekap WIB
+barter_checker: Optional[BarterChecker] = None
+if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
+    barter_checker = BarterChecker(TELEGRAM_API_ID, TELEGRAM_API_HASH, db)
 
 app = FastAPI(title="BotFsub", version="2.28.0-cors-safe")
 app.add_middleware(
@@ -467,6 +477,22 @@ class BotImportSettingsRequest(BotSettingsTransferOptions):
 class TemplatePresetRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=80)
     settings: Dict[str, Any] = Field(default_factory=dict)
+
+
+class AssistantSendCodeRequest(BaseModel):
+    phone: str = Field(..., min_length=5)
+
+
+class AssistantVerifyCodeRequest(BaseModel):
+    phone: str = Field(..., min_length=5)
+    code: str = Field(..., min_length=3)
+    password: Optional[str] = None
+    phone_code_hash: Optional[str] = None
+
+
+class AssistantCheckBarterRequest(BaseModel):
+    text: str = Field(..., min_length=10)
+    only_passed_slots: bool = True
 
 
 async def require_db():
@@ -1372,6 +1398,10 @@ async def ensure_indexes():
     await db.template_presets.create_index("updated_at")
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1), ("channels_signature", 1)], unique=True)
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1)])
+    # Barter checker
+    await db.barter_lists.create_index([("chat_id", 1), ("date", 1)], unique=True)
+    await db.barter_lists.create_index("created_at")
+    await db.assistant_sessions.create_index("updated_at")
 
 
 async def migrate_old_global_settings():
@@ -3050,6 +3080,27 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
         await import_storage_channel_post(message, bot_doc, bot_object_id)
 
+    @router.message(F.chat.type.in_({"group", "supergroup"}))
+    async def on_group_message(message: Message):
+        """Auto-detect list barter di group dan trigger pengecekan."""
+        if not barter_checker:
+            return
+        text = message.text or message.caption or ""
+        if not text or not is_barter_list_message(text):
+            return
+        bot_doc = await get_cached_bot_doc(bot_object_id)
+        if not bot_doc:
+            return
+        # Hanya proses jika pengirim adalah owner/admin
+        user_id = message.from_user.id if message.from_user else None
+        if not is_allowed_panel_admin(bot_doc, user_id):
+            return
+        # Trigger cek barter di background
+        asyncio.create_task(_run_barter_check_from_group(
+            message.bot, message.chat.id, text, bot_object_id
+        ))
+        logger.info("Barter list detected in group %s by user %s, checking...", message.chat.id, user_id)
+
     @router.message()
     async def on_owner_upload(message: Message):
         bot_doc = await get_cached_bot_doc(bot_object_id)
@@ -3456,9 +3507,21 @@ async def on_startup():
     if running_bots:
         await asyncio.gather(*[_safe_start(doc) for doc in running_bots])
 
+    # Start barter scheduler jika assistant dikonfigurasi
+    global _barter_scheduler_task
+    if barter_checker:
+        _barter_scheduler_task = asyncio.create_task(_barter_scheduler())
+        logger.info("Barter checker scheduler started (recap at %02d:00 WIB)", BARTER_CHECK_HOUR)
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
+    # Cancel barter scheduler
+    global _barter_scheduler_task
+    if _barter_scheduler_task:
+        _barter_scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _barter_scheduler_task
     # Jangan hapus webhook saat container restart normal; cukup tutup session lokal.
     # Kalau webhook dihapus saat deploy, bot bisa terlihat mati sampai auto-start selesai.
     for key in list(bot_runners.keys()):
@@ -4057,6 +4120,242 @@ async def legacy_add_required_channel(payload: ChannelRequest, _: bool = Depends
 async def global_error_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error: %s", exc)
     return JSONResponse(status_code=500, content={"detail": str(exc)})
+
+
+# =========================
+# ASSISTANT / BARTER CHECKER API
+# =========================
+
+@app.get("/api/assistant/status")
+async def assistant_status(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Cek status assistant: apakah sudah login dan siap dipakai."""
+    if not barter_checker:
+        return {
+            "configured": False,
+            "logged_in": False,
+            "message": "TELEGRAM_API_ID dan TELEGRAM_API_HASH belum diset di ENV.",
+        }
+    logged_in = await barter_checker.is_logged_in()
+    return {
+        "configured": True,
+        "logged_in": logged_in,
+        "message": "Assistant aktif dan siap." if logged_in else "Assistant belum login. Silakan login dari menu Assistant.",
+    }
+
+
+@app.post("/api/assistant/send-code")
+async def assistant_send_code(payload: AssistantSendCodeRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Kirim OTP ke nomor HP untuk login assistant."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="TELEGRAM_API_ID dan TELEGRAM_API_HASH belum diset.")
+    result = await barter_checker.send_code(payload.phone)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("error", "Gagal kirim kode."))
+    return {"message": "Kode OTP dikirim ke Telegram.", "phone_code_hash": result.get("phone_code_hash")}
+
+
+@app.post("/api/assistant/verify-code")
+async def assistant_verify_code(payload: AssistantVerifyCodeRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Verifikasi OTP dan aktifkan assistant."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="TELEGRAM_API_ID dan TELEGRAM_API_HASH belum diset.")
+    result = await barter_checker.verify_code(
+        phone=payload.phone,
+        code=payload.code,
+        password=payload.password,
+        phone_code_hash=payload.phone_code_hash,
+    )
+    if not result.get("ok"):
+        status_code = 400
+        if result.get("need_2fa"):
+            status_code = 422
+        raise HTTPException(status_code=status_code, detail=result.get("error", "Verifikasi gagal."))
+    return result
+
+
+@app.post("/api/assistant/logout")
+async def assistant_logout(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Logout assistant dan hapus session."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+    return await barter_checker.logout()
+
+
+@app.post("/api/assistant/check-barter")
+async def assistant_check_barter(payload: AssistantCheckBarterRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Manual trigger cek barter dari website."""
+    if not barter_checker:
+        raise HTTPException(status_code=400, detail="Assistant belum dikonfigurasi.")
+
+    if not await barter_checker.is_logged_in():
+        raise HTTPException(status_code=400, detail="Assistant belum login.")
+
+    if not is_barter_list_message(payload.text):
+        raise HTTPException(status_code=400, detail="Format list barter tidak valid. Minimal 3 slot dengan format: XX-XX = link")
+
+    sections = parse_barter_sections(payload.text)
+    if not sections:
+        raise HTTPException(status_code=400, detail="Tidak ada slot barter yang bisa di-parse.")
+
+    # Ambil semua bot username yang terdaftar di panel
+    bot_usernames = list(await allowed_bot_usernames())
+    if not bot_usernames:
+        raise HTTPException(status_code=400, detail="Belum ada bot terdaftar di panel.")
+
+    results = await barter_checker.check_barter_list(
+        sections=sections,
+        bot_usernames=bot_usernames,
+        only_passed_slots=payload.only_passed_slots,
+    )
+    report = barter_checker.format_report(results, mode="realtime" if payload.only_passed_slots else "rekap")
+
+    return {
+        "report": report,
+        "results": results,
+        "bot_usernames_checked": bot_usernames,
+    }
+
+
+@app.get("/api/assistant/barter-history")
+async def assistant_barter_history(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Ambil history list barter yang pernah dikirim."""
+    docs = await db.barter_lists.find({}).sort("created_at", -1).limit(20).to_list(length=20)
+    return {"lists": [serialize_doc(doc) for doc in docs]}
+
+
+async def _run_barter_check_from_group(bot: Bot, chat_id: int, text: str, bot_object_id: str):
+    """Background task: cek barter dan kirim laporan ke group."""
+    if not barter_checker or not await barter_checker.is_logged_in():
+        return
+
+    sections = parse_barter_sections(text)
+    if not sections:
+        return
+
+    bot_usernames = list(await allowed_bot_usernames())
+    if not bot_usernames:
+        return
+
+    # Simpan list ke MongoDB
+    await db.barter_lists.update_one(
+        {"chat_id": chat_id, "date": now_wib().strftime("%Y-%m-%d")},
+        {"$set": {
+            "chat_id": chat_id,
+            "text": text[:4000],
+            "sections": sections,
+            "bot_object_id": bot_object_id,
+            "date": now_wib().strftime("%Y-%m-%d"),
+            "updated_at": now_utc(),
+        }, "$setOnInsert": {"created_at": now_utc()}},
+        upsert=True,
+    )
+
+    results = await barter_checker.check_barter_list(
+        sections=sections,
+        bot_usernames=bot_usernames,
+        only_passed_slots=True,
+    )
+    report = barter_checker.format_report(results, mode="realtime")
+
+    # Kirim laporan ke group
+    # Split kalau terlalu panjang (Telegram max 4096 chars)
+    if len(report) <= 4000:
+        with suppress(TelegramAPIError):
+            await bot.send_message(chat_id=chat_id, text=report, parse_mode=ParseMode.HTML)
+    else:
+        parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
+        for part in parts:
+            with suppress(TelegramAPIError):
+                await bot.send_message(chat_id=chat_id, text=part, parse_mode=ParseMode.HTML)
+            await asyncio.sleep(0.5)
+
+
+async def _run_scheduled_barter_recap():
+    """Scheduled task: jam 23:00 WIB cek ulang semua list barter hari ini."""
+    if not barter_checker or not await barter_checker.is_logged_in():
+        return
+
+    today = now_wib().strftime("%Y-%m-%d")
+    lists = await db.barter_lists.find({"date": today}).to_list(length=50)
+    if not lists:
+        return
+
+    bot_usernames = list(await allowed_bot_usernames())
+    if not bot_usernames:
+        return
+
+    for barter_list in lists:
+        chat_id = barter_list.get("chat_id")
+        sections = barter_list.get("sections")
+        bot_object_id = barter_list.get("bot_object_id")
+        if not chat_id or not sections:
+            continue
+
+        results = await barter_checker.check_barter_list(
+            sections=sections,
+            bot_usernames=bot_usernames,
+            only_passed_slots=False,  # Cek semua slot
+        )
+        report = barter_checker.format_report(results, mode="rekap")
+
+        # Kirim ke group via bot yang terdaftar
+        runner = None
+        if bot_object_id:
+            runner = bot_runners.get(bot_object_id)
+        if not runner:
+            # Pakai bot pertama yang running
+            for key, r in bot_runners.items():
+                runner = r
+                break
+
+        if runner and runner.get("bot"):
+            if len(report) <= 4000:
+                with suppress(TelegramAPIError):
+                    await runner["bot"].send_message(chat_id=chat_id, text=report, parse_mode=ParseMode.HTML)
+            else:
+                parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
+                for part in parts:
+                    with suppress(TelegramAPIError):
+                        await runner["bot"].send_message(chat_id=chat_id, text=part, parse_mode=ParseMode.HTML)
+                    await asyncio.sleep(0.5)
+
+        await asyncio.sleep(2)  # Jeda antar group
+
+
+async def _barter_scheduler():
+    """Background scheduler: jalankan rekap barter setiap hari jam BARTER_CHECK_HOUR WIB."""
+    while True:
+        try:
+            now = now_wib()
+            # Hitung detik sampai jam rekap berikutnya
+            target_hour = BARTER_CHECK_HOUR
+            target = now.replace(hour=target_hour, minute=0, second=0, microsecond=0)
+            if now >= target:
+                # Sudah lewat hari ini, target besok
+                target = target.replace(day=target.day + 1)
+
+            wait_seconds = (target - now).total_seconds()
+            if wait_seconds < 0:
+                wait_seconds = 3600  # Fallback 1 jam
+
+            logger.info("Barter scheduler: next recap at %s WIB (in %.0f seconds)", target.strftime("%H:%M"), wait_seconds)
+            await asyncio.sleep(wait_seconds)
+
+            # Jalankan rekap
+            logger.info("Barter scheduler: running daily recap...")
+            await _run_scheduled_barter_recap()
+            logger.info("Barter scheduler: daily recap done.")
+
+            # Tunggu 60 detik agar tidak double-trigger
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Barter scheduler error: %s", exc)
+            await asyncio.sleep(300)  # Retry setelah 5 menit
+
+
+_barter_scheduler_task: Optional[asyncio.Task] = None
 
 
 if __name__ == "__main__":
