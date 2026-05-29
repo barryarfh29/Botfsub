@@ -669,6 +669,7 @@ class BarterChecker:
                 {"$set": {
                     "chat_id": int(chat_id), "text": text[:4000],
                     "sections": sections,
+                    "sender_id": event.sender_id,
                     "date": now_wib().strftime("%Y-%m-%d"),
                     "updated_at": datetime.now(timezone.utc),
                 }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
@@ -873,6 +874,24 @@ class BarterChecker:
                         for part in parts:
                             await client.send_message(int(chat_id), part, parse_mode="html")
                             await asyncio.sleep(0.5)
+
+                    # Tag admin jika ada slot not_found
+                    not_found_slots: List[str] = []
+                    for section in results:
+                        for slot in section.get("slots", []):
+                            if slot.get("status") == "not_found":
+                                not_found_slots.append(slot.get("slot", "?"))
+
+                    if not_found_slots:
+                        sender_id = barter_list.get("sender_id")
+                        if sender_id:
+                            slot_list_str = ", ".join(not_found_slots)
+                            tag_msg = (
+                                f"⚠️ <a href=\"tg://user?id={sender_id}\">Admin</a>, "
+                                f"ada {len(not_found_slots)} slot yang belum diposting lawan barter: "
+                                f"{slot_list_str}. 🔔 Tolong tanyakan ke lawan barter."
+                            )
+                            await client.send_message(int(chat_id), tag_msg, parse_mode="html")
                 finally:
                     await client.disconnect()
             await asyncio.sleep(2)
