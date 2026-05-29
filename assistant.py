@@ -643,6 +643,24 @@ class BarterChecker:
             if not sections:
                 return
 
+            # Jalankan proses cek di background task agar tidak blocking handler
+            asyncio.create_task(self._process_barter_check(
+                chat_id=chat_id,
+                msg_id=event.message.id,
+                sender_id=event.sender_id,
+                text=text,
+                sections=sections,
+                bot_usernames=bot_usernames,
+            ))
+
+        except Exception as exc:
+            logger.exception("Error handling barter list: %s", exc)
+
+    async def _process_barter_check(self, chat_id: int, msg_id: int, sender_id,
+                                     text: str, sections: List[Dict[str, Any]],
+                                     bot_usernames: List[str]):
+        """Background task: cek barter list dan kirim laporan."""
+        try:
             # Hitung total slot yang akan dicek
             total_slots = sum(len(s.get("slots", [])) for s in sections)
             passed_slots = sum(
@@ -650,27 +668,23 @@ class BarterChecker:
                 if slot_already_passed(slot["hour_start"], slot["hour_end"])
             )
 
-            # Kirim pesan progress awal — akan di-edit live setiap slot selesai
-            live_client = await self.get_client()
+            # Kirim pesan progress awal — gunakan self.client (listener client)
             live_msg = None
-            if live_client:
-                try:
-                    live_msg = await live_client.send_message(
+            if self.client:
+                with suppress(Exception):
+                    live_msg = await self.client.send_message(
                         chat_id,
                         f"⏳ <b>Mengecek {passed_slots} dari {total_slots} slot barter...</b>\n\n🔄 Sedang scan channel...",
                         parse_mode="html",
                     )
-                finally:
-                    await live_client.disconnect()
 
             # Simpan list — pakai message_id sebagai key agar setiap pesan unik
-            msg_id = event.message.id
             await self.db.barter_lists.update_one(
                 {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
                 {"$set": {
                     "chat_id": int(chat_id), "text": text[:4000],
                     "sections": sections,
-                    "sender_id": event.sender_id,
+                    "sender_id": sender_id,
                     "message_id": msg_id,
                     "date": now_wib().strftime("%Y-%m-%d"),
                     "updated_at": datetime.now(timezone.utc),
@@ -678,118 +692,115 @@ class BarterChecker:
                 upsert=True,
             )
 
-            # Live check: cek slot satu per satu, edit pesan setiap selesai
+            # Cek slot satu per satu menggunakan self.client
             content_links = await self.get_content_links()
-            bot_usernames = await self.get_bot_usernames()
 
-            client = await self.get_client()
-            if not client:
+            if not self.client:
+                logger.warning("No active client for barter check, skipping.")
                 return
 
-            try:
-                all_results: List[Dict[str, Any]] = []
-                checked_count = 0
+            all_results: List[Dict[str, Any]] = []
+            checked_count = 0
 
-                for section in sections:
-                    section_result = {
-                        "channel_name": section.get("channel_name", ""),
-                        "channel_link": section.get("channel_link", ""),
-                        "slots": [],
-                    }
-                    for slot in section.get("slots", []):
-                        if not slot_already_passed(slot["hour_start"], slot["hour_end"]):
+            for section in sections:
+                section_result = {
+                    "channel_name": section.get("channel_name", ""),
+                    "channel_link": section.get("channel_link", ""),
+                    "slots": [],
+                }
+                for slot in section.get("slots", []):
+                    if not slot_already_passed(slot["hour_start"], slot["hour_end"]):
+                        section_result["slots"].append({
+                            "slot": slot["slot"], "target": slot["target"],
+                            "status": "pending", "message": "⏳ Belum waktunya",
+                        })
+                        continue
+
+                    join_result = await self.join_channel(self.client, slot)
+                    if not join_result.get("ok"):
+                        section_result["slots"].append({
+                            "slot": slot["slot"], "target": slot["target"],
+                            "status": "error",
+                            "message": f"⚠️ {join_result.get('error', 'Gagal join')}",
+                        })
+                    else:
+                        await asyncio.sleep(1)
+                        scan = await self.scan_channel(self.client, slot, bot_usernames, content_links,
+                                                       entity=join_result.get("entity"))
+                        if scan.get("found"):
                             section_result["slots"].append({
                                 "slot": slot["slot"], "target": slot["target"],
-                                "status": "pending", "message": "⏳ Belum waktunya",
+                                "status": "found",
+                                "views": scan.get("views"),
+                                "post_time": scan.get("post_time_str"),
+                                "message": f"✅ | View: {scan.get('views') or '?'} | {scan.get('post_time_str', '?')}",
                             })
-                            continue
-
-                        join_result = await self.join_channel(client, slot)
-                        if not join_result.get("ok"):
+                        elif scan.get("ok"):
+                            section_result["slots"].append({
+                                "slot": slot["slot"], "target": slot["target"],
+                                "status": "not_found",
+                                "message": "❌ Konten tidak ada",
+                            })
+                        else:
                             section_result["slots"].append({
                                 "slot": slot["slot"], "target": slot["target"],
                                 "status": "error",
-                                "message": f"⚠️ {join_result.get('error', 'Gagal join')}",
+                                "message": f"⚠️ {scan.get('error', 'Gagal')}",
                             })
-                        else:
-                            await asyncio.sleep(1)
-                            scan = await self.scan_channel(client, slot, bot_usernames, content_links,
-                                                           entity=join_result.get("entity"))
-                            if scan.get("found"):
-                                section_result["slots"].append({
-                                    "slot": slot["slot"], "target": slot["target"],
-                                    "status": "found",
-                                    "views": scan.get("views"),
-                                    "post_time": scan.get("post_time_str"),
-                                    "message": f"✅ | View: {scan.get('views') or '?'} | {scan.get('post_time_str', '?')}",
-                                })
-                            elif scan.get("ok"):
-                                section_result["slots"].append({
-                                    "slot": slot["slot"], "target": slot["target"],
-                                    "status": "not_found",
-                                    "message": "❌ Konten tidak ada",
-                                })
-                            else:
-                                section_result["slots"].append({
-                                    "slot": slot["slot"], "target": slot["target"],
-                                    "status": "error",
-                                    "message": f"⚠️ {scan.get('error', 'Gagal')}",
-                                })
 
-                        checked_count += 1
+                    checked_count += 1
 
-                        # Live edit: update pesan setiap slot selesai
-                        if live_msg:
-                            progress_results = all_results + [section_result]
-                            progress_report = self.format_report(progress_results, mode="realtime")
-                            progress_text = f"🔄 <b>Checking... ({checked_count}/{passed_slots})</b>\n\n{progress_report}"
-                            if len(progress_text) <= 4000:
-                                with suppress(Exception):
-                                    await client.edit_message(chat_id, live_msg.id, progress_text, parse_mode="html")
+                    # Live edit: update pesan setiap slot selesai
+                    if live_msg and self.client:
+                        progress_results = all_results + [section_result]
+                        progress_report = self.format_report(progress_results, mode="realtime")
+                        progress_text = f"🔄 <b>Checking... ({checked_count}/{passed_slots})</b>\n\n{progress_report}"
+                        if len(progress_text) <= 4000:
+                            with suppress(Exception):
+                                await self.client.edit_message(chat_id, live_msg.id, progress_text, parse_mode="html")
 
-                        await asyncio.sleep(JOIN_DELAY_SECONDS)
+                    await asyncio.sleep(JOIN_DELAY_SECONDS)
 
-                    all_results.append(section_result)
+                all_results.append(section_result)
 
-                # Final edit: laporan lengkap
-                final_report = self.format_report(all_results, mode="realtime")
+            # Final edit: laporan lengkap
+            final_report = self.format_report(all_results, mode="realtime")
+            if self.client:
                 if live_msg:
                     if len(final_report) <= 4000:
                         with suppress(Exception):
-                            await client.edit_message(chat_id, live_msg.id, final_report, parse_mode="html")
+                            await self.client.edit_message(chat_id, live_msg.id, final_report, parse_mode="html")
                     else:
                         with suppress(Exception):
-                            await client.delete_messages(chat_id, [live_msg.id])
+                            await self.client.delete_messages(chat_id, [live_msg.id])
                         parts = [final_report[i:i + 4000] for i in range(0, len(final_report), 4000)]
                         for part in parts:
-                            await client.send_message(chat_id, part, parse_mode="html")
+                            await self.client.send_message(chat_id, part, parse_mode="html")
                             await asyncio.sleep(0.5)
                         live_msg = None
                 else:
                     if len(final_report) <= 4000:
-                        sent = await client.send_message(chat_id, final_report, parse_mode="html")
+                        sent = await self.client.send_message(chat_id, final_report, parse_mode="html")
                         live_msg = sent
                     else:
                         parts = [final_report[i:i + 4000] for i in range(0, len(final_report), 4000)]
                         for part in parts:
-                            await client.send_message(chat_id, part, parse_mode="html")
+                            await self.client.send_message(chat_id, part, parse_mode="html")
                             await asyncio.sleep(0.5)
 
-                # Simpan message_id untuk periodic recheck
-                if live_msg:
-                    await self.db.barter_lists.update_one(
-                        {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
-                        {"$set": {
-                            "report_message_id": live_msg.id,
-                            "last_results": all_results,
-                            "monitoring": True,
-                        }},
-                    )
-            finally:
-                await client.disconnect()
+            # Simpan message_id untuk periodic recheck
+            if live_msg:
+                await self.db.barter_lists.update_one(
+                    {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
+                    {"$set": {
+                        "report_message_id": live_msg.id,
+                        "last_results": all_results,
+                        "monitoring": True,
+                    }},
+                )
 
         except Exception as exc:
-            logger.exception("Error handling barter list: %s", exc)
+            logger.exception("Error processing barter check for group %s msg %s: %s", chat_id, msg_id, exc)
 
     async def start_listener(self):
         """Start userbot listener untuk auto-detect list barter di group."""
