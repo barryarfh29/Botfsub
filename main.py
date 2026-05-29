@@ -4365,21 +4365,34 @@ async def _barter_scheduler():
             now = now_app_tz()
             current_hour = now.hour
             current_minute = now.minute
+            today = now.strftime("%Y-%m-%d")
 
-            # Kalau sudah lewat jam:menit rekap, stop monitoring hari ini
+            # Kalau sudah lewat jam:menit rekap, cek apakah rekap hari ini sudah jalan
             if (current_hour > BARTER_CHECK_HOUR) or (current_hour == BARTER_CHECK_HOUR and current_minute >= BARTER_CHECK_MINUTE):
-                # Jalankan rekap final
-                if barter_checker and await barter_checker.is_logged_in():
-                    logger.info("Barter scheduler: running daily recap...")
-                    await barter_checker.run_daily_recap()
-                    # Matikan monitoring untuk hari ini
-                    if db is not None:
-                        today = now.strftime("%Y-%m-%d")
-                        await db.barter_lists.update_many(
-                            {"date": today, "monitoring": True},
-                            {"$set": {"monitoring": False}},
-                        )
-                    logger.info("Barter scheduler: daily recap done, monitoring stopped.")
+                # Cek flag rekap hari ini
+                recap_done = False
+                if db is not None:
+                    flag = await db.barter_recap_flags.find_one({"_id": today})
+                    recap_done = bool(flag)
+
+                if not recap_done:
+                    # Jalankan rekap final
+                    if barter_checker and await barter_checker.is_logged_in():
+                        logger.info("Barter scheduler: running daily recap...")
+                        await barter_checker.run_daily_recap()
+                        # Matikan monitoring untuk hari ini
+                        if db is not None:
+                            await db.barter_lists.update_many(
+                                {"date": today, "monitoring": True},
+                                {"$set": {"monitoring": False}},
+                            )
+                            # Set flag agar tidak double recap
+                            await db.barter_recap_flags.update_one(
+                                {"_id": today},
+                                {"$set": {"done": True, "at": datetime.now(timezone.utc)}},
+                                upsert=True,
+                            )
+                        logger.info("Barter scheduler: daily recap done, monitoring stopped.")
 
                 # Tunggu sampai besok
                 from datetime import timedelta
@@ -4388,7 +4401,7 @@ async def _barter_scheduler():
                 await asyncio.sleep(max(wait, 60))
                 continue
 
-            # Periodic recheck setiap 10 menit (hanya kalau belum jam rekap)
+            # Periodic recheck (hanya kalau belum jam rekap)
             if barter_checker and await barter_checker.is_logged_in():
                 await barter_checker.run_periodic_recheck()
 
