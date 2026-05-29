@@ -632,7 +632,7 @@ class BarterChecker:
             if chat_id not in monitored and -chat_id not in monitored:
                 return
 
-            logger.info("Barter list detected in group %s, checking...", chat_id)
+            logger.info("Barter list detected in group %s (msg %s), checking...", chat_id, event.message.id)
 
             bot_usernames = await self.get_bot_usernames()
             if not bot_usernames:
@@ -663,13 +663,15 @@ class BarterChecker:
                 finally:
                     await live_client.disconnect()
 
-            # Simpan list
+            # Simpan list — pakai message_id sebagai key agar setiap pesan unik
+            msg_id = event.message.id
             await self.db.barter_lists.update_one(
-                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d")},
+                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
                 {"$set": {
                     "chat_id": int(chat_id), "text": text[:4000],
                     "sections": sections,
                     "sender_id": event.sender_id,
+                    "message_id": msg_id,
                     "date": now_wib().strftime("%Y-%m-%d"),
                     "updated_at": datetime.now(timezone.utc),
                 }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
@@ -776,7 +778,7 @@ class BarterChecker:
                 # Simpan message_id untuk periodic recheck
                 if live_msg:
                     await self.db.barter_lists.update_one(
-                        {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d")},
+                        {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
                         {"$set": {
                             "report_message_id": live_msg.id,
                             "last_results": all_results,
