@@ -755,21 +755,33 @@ class BarterChecker:
                         with suppress(Exception):
                             await client.edit_message(chat_id, live_msg.id, final_report, parse_mode="html")
                     else:
-                        # Terlalu panjang untuk edit, hapus dan kirim baru
                         with suppress(Exception):
                             await client.delete_messages(chat_id, [live_msg.id])
                         parts = [final_report[i:i + 4000] for i in range(0, len(final_report), 4000)]
                         for part in parts:
                             await client.send_message(chat_id, part, parse_mode="html")
                             await asyncio.sleep(0.5)
+                        live_msg = None
                 else:
                     if len(final_report) <= 4000:
-                        await client.send_message(chat_id, final_report, parse_mode="html")
+                        sent = await client.send_message(chat_id, final_report, parse_mode="html")
+                        live_msg = sent
                     else:
                         parts = [final_report[i:i + 4000] for i in range(0, len(final_report), 4000)]
                         for part in parts:
                             await client.send_message(chat_id, part, parse_mode="html")
                             await asyncio.sleep(0.5)
+
+                # Simpan message_id untuk periodic recheck
+                if live_msg:
+                    await self.db.barter_lists.update_one(
+                        {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d")},
+                        {"$set": {
+                            "report_message_id": live_msg.id,
+                            "last_results": all_results,
+                            "monitoring": True,
+                        }},
+                    )
             finally:
                 await client.disconnect()
 
@@ -863,4 +875,55 @@ class BarterChecker:
                             await asyncio.sleep(0.5)
                 finally:
                     await client.disconnect()
+            await asyncio.sleep(2)
+
+    async def run_periodic_recheck(self):
+        """Recheck slot yang masih 'Konten tidak ada' dan edit pesan laporan.
+
+        Jalan setiap 10 menit sampai jam 23 WIB. Kalau ada slot yang berubah
+        dari 'tidak ada' ke 'ditemukan', pesan laporan di-edit otomatis.
+        """
+        today = now_wib().strftime("%Y-%m-%d")
+        lists = await self.db.barter_lists.find({
+            "date": today,
+            "monitoring": True,
+            "report_message_id": {"$exists": True},
+        }).to_list(length=50)
+
+        if not lists:
+            return
+
+        bot_usernames = await self.get_bot_usernames()
+        content_links = await self.get_content_links()
+        if not bot_usernames and not content_links:
+            return
+
+        for barter_list in lists:
+            chat_id = barter_list.get("chat_id")
+            sections = barter_list.get("sections")
+            report_msg_id = barter_list.get("report_message_id")
+            if not chat_id or not sections or not report_msg_id:
+                continue
+
+            # Recheck semua slot
+            results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=True)
+            report = self.format_report(results, mode="realtime")
+
+            # Edit pesan laporan
+            client = await self.get_client()
+            if client:
+                try:
+                    if len(report) <= 4000:
+                        with suppress(Exception):
+                            await client.edit_message(int(chat_id), int(report_msg_id), report, parse_mode="html")
+                except Exception:
+                    pass
+                finally:
+                    await client.disconnect()
+
+            # Update results di DB
+            await self.db.barter_lists.update_one(
+                {"chat_id": int(chat_id), "date": today},
+                {"$set": {"last_results": results, "last_recheck_at": datetime.now(timezone.utc)}},
+            )
             await asyncio.sleep(2)

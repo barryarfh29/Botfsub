@@ -4237,28 +4237,45 @@ async def assistant_barter_history(_: bool = Depends(require_admin), __=Depends(
 
 
 async def _barter_scheduler():
-    """Background scheduler: rekap barter jam BARTER_CHECK_HOUR WIB."""
+    """Background scheduler: recheck setiap 10 menit + rekap jam BARTER_CHECK_HOUR WIB."""
+    RECHECK_INTERVAL = 600  # 10 menit
     while True:
         try:
             now = now_app_tz()
-            target = now.replace(hour=BARTER_CHECK_HOUR, minute=0, second=0, microsecond=0)
-            if now >= target:
-                from datetime import timedelta
-                target += timedelta(days=1)
-            wait_seconds = (target - now).total_seconds()
-            logger.info("Barter scheduler: next recap in %.0f seconds", wait_seconds)
-            await asyncio.sleep(wait_seconds)
+            current_hour = now.hour
 
+            # Kalau sudah lewat jam rekap, stop monitoring hari ini
+            if current_hour >= BARTER_CHECK_HOUR:
+                # Jalankan rekap final
+                if barter_checker and await barter_checker.is_logged_in():
+                    logger.info("Barter scheduler: running daily recap...")
+                    await barter_checker.run_daily_recap()
+                    # Matikan monitoring untuk hari ini
+                    if db is not None:
+                        today = now.strftime("%Y-%m-%d")
+                        await db.barter_lists.update_many(
+                            {"date": today, "monitoring": True},
+                            {"$set": {"monitoring": False}},
+                        )
+                    logger.info("Barter scheduler: daily recap done, monitoring stopped.")
+
+                # Tunggu sampai besok
+                from datetime import timedelta
+                tomorrow = now.replace(hour=0, minute=5, second=0, microsecond=0) + timedelta(days=1)
+                wait = (tomorrow - now).total_seconds()
+                await asyncio.sleep(max(wait, 60))
+                continue
+
+            # Periodic recheck setiap 10 menit (hanya kalau belum jam rekap)
             if barter_checker and await barter_checker.is_logged_in():
-                logger.info("Barter scheduler: running daily recap...")
-                await barter_checker.run_daily_recap()
-                logger.info("Barter scheduler: done.")
-            await asyncio.sleep(60)
+                await barter_checker.run_periodic_recheck()
+
+            await asyncio.sleep(RECHECK_INTERVAL)
         except asyncio.CancelledError:
             break
         except Exception as exc:
             logger.exception("Barter scheduler error: %s", exc)
-            await asyncio.sleep(300)
+            await asyncio.sleep(60)
 
 
 _barter_scheduler_task: Optional[asyncio.Task] = None
