@@ -136,6 +136,7 @@ db = mongo_client[MONGO_DB_NAME] if mongo_client is not None else None
 TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rekap WIB
+BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "0") or "0")  # Menit rekap WIB
 BARTER_RECHECK_INTERVAL = int(os.getenv("BARTER_RECHECK_INTERVAL", "600") or "600")
 barter_checker: Optional[BarterChecker] = None
 if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
@@ -4243,14 +4244,15 @@ async def assistant_barter_history(_: bool = Depends(require_admin), __=Depends(
 
 
 async def _barter_scheduler():
-    """Background scheduler: recheck setiap BARTER_RECHECK_INTERVAL detik + rekap jam BARTER_CHECK_HOUR WIB."""
+    """Background scheduler: recheck setiap BARTER_RECHECK_INTERVAL detik + rekap jam BARTER_CHECK_HOUR:BARTER_CHECK_MINUTE WIB."""
     while True:
         try:
             now = now_app_tz()
             current_hour = now.hour
+            current_minute = now.minute
 
-            # Kalau sudah lewat jam rekap, stop monitoring hari ini
-            if current_hour >= BARTER_CHECK_HOUR:
+            # Kalau sudah lewat jam:menit rekap, stop monitoring hari ini
+            if (current_hour > BARTER_CHECK_HOUR) or (current_hour == BARTER_CHECK_HOUR and current_minute >= BARTER_CHECK_MINUTE):
                 # Jalankan rekap final
                 if barter_checker and await barter_checker.is_logged_in():
                     logger.info("Barter scheduler: running daily recap...")
