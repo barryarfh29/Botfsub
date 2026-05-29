@@ -152,10 +152,8 @@ def is_barter_list_message(text: str) -> bool:
 
 
 def slot_already_passed(hour_start: int, hour_end: int) -> bool:
-    """Cek apakah slot jam sudah lewat."""
-    current_hour = now_wib().hour
-    end = hour_end if hour_end != 0 else 24
-    return current_hour >= end
+    """Selalu return True — semua slot langsung dicek realtime."""
+    return True
 
 
 class BarterChecker:
