@@ -1,13 +1,15 @@
 """
-Barter Checker Assistant — Userbot Telethon untuk cek channel barter.
+Barter Checker Assistant — Userbot Telethon.
 
-Fitur:
-- Login via website (kirim OTP, verifikasi, simpan session di MongoDB)
-- Auto-detect list barter dari group (format: XX-XX = link/username)
-- Realtime check saat admin kirim list (cek slot yang jam-nya sudah lewat)
-- Scheduled check jam 23:00 WIB (rekap final semua slot)
-- Scan 50 pesan terakhir per channel
-- Laporan dikirim ke group yang sama
+Semua dihandle oleh userbot (akun Telegram biasa):
+- Userbot join group admin → detect list barter otomatis
+- Userbot join channel barter lawan → scan post
+- Cari link bot kamu (t.me/NamaBot?start=xxx) di channel lawan
+- Cek view + jam posting
+- Kirim laporan ke group admin
+
+Tidak perlu bot utama di group. Tidak perlu admin terdaftar di panel.
+Cukup daftarkan group ID dari website.
 """
 
 import asyncio
@@ -16,10 +18,10 @@ import re
 import time
 from contextlib import suppress
 from datetime import datetime, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
-from telethon import TelegramClient
+from telethon import TelegramClient, events
 from telethon.errors import (
     ChannelPrivateError,
     FloodWaitError,
@@ -30,14 +32,12 @@ from telethon.errors import (
 from telethon.sessions import StringSession
 from telethon.tl.functions.channels import JoinChannelRequest
 from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.tl.types import PeerChannel, PeerChat
 
 logger = logging.getLogger("assistant")
 
-# Rate limit: jeda antar join channel agar akun tidak kena ban
 JOIN_DELAY_SECONDS = 3.0
-# Jumlah pesan yang di-scan per channel
 SCAN_MESSAGE_LIMIT = 50
-# Timezone
 APP_TZ = ZoneInfo("Asia/Jakarta")
 
 
@@ -46,12 +46,11 @@ def now_wib() -> datetime:
 
 
 def parse_invite_hash(url: str) -> Optional[str]:
-    """Extract invite hash dari link private channel (t.me/+xxx atau t.me/joinchat/xxx)."""
+    """Extract invite hash dari link private channel."""
     patterns = [
         r"(?:https?://)?(?:www\.)?t\.me/\+([A-Za-z0-9_-]+)",
         r"(?:https?://)?(?:www\.)?t\.me/joinchat/([A-Za-z0-9_-]+)",
         r"(?:https?://)?(?:www\.)?telegram\.me/\+([A-Za-z0-9_-]+)",
-        r"(?:https?://)?(?:www\.)?telegram\.me/joinchat/([A-Za-z0-9_-]+)",
     ]
     for pattern in patterns:
         m = re.search(pattern, url.strip())
@@ -66,68 +65,35 @@ def parse_public_username(url: str) -> Optional[str]:
     if url.startswith("@"):
         return url.lstrip("@").strip()
     patterns = [
-        r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,32})(?:\?|$|/)",
-        r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,32})$",
+        r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,32})(?:\?|$|/|$)",
     ]
     for pattern in patterns:
         m = re.search(pattern, url.strip())
         if m:
             username = m.group(1)
-            # Exclude jika ini invite link
             if username in ("joinchat",):
-                return None
-            if username.startswith("+"):
                 return None
             return username
     return None
 
 
 def parse_barter_list(text: str) -> List[Dict[str, Any]]:
-    """Parse list barter dari pesan admin.
-
-    Format yang didukung:
-    XX-XX = link/username [emoji/note]
-
-    Contoh:
-    02-04 = @enokiliaa_fish 1 🦷
-    04-06 = https://t.me/+ZiRkIZO1wzo1OGQ1 🤮
-
-    Return list of:
-    {
-        "slot": "02-04",
-        "hour_start": 2,
-        "hour_end": 4,
-        "target": "@username" atau "https://t.me/+xxx",
-        "invite_hash": "xxx" atau None,
-        "public_username": "xxx" atau None,
-    }
-    """
+    """Parse list barter. Format: XX-XX = link/username [emoji/note]"""
     lines = text.strip().splitlines()
     slots: List[Dict[str, Any]] = []
-
-    slot_pattern = re.compile(
-        r"(\d{1,2})\s*[-–]\s*(\d{1,2})\s*=\s*(.+)",
-        re.IGNORECASE,
-    )
+    slot_pattern = re.compile(r"(\d{1,2})\s*[-–]\s*(\d{1,2})\s*=\s*(.+)", re.IGNORECASE)
 
     for line in lines:
         line = line.strip()
         m = slot_pattern.match(line)
         if not m:
             continue
-
         hour_start = int(m.group(1))
         hour_end = int(m.group(2))
         target_raw = m.group(3).strip()
 
-        # Extract link/username dari target (bisa ada emoji/note setelahnya)
-        # Cari URL atau @username pertama
-        url_match = re.search(
-            r"(https?://[^\s]+|@[A-Za-z0-9_]{5,32})",
-            target_raw,
-        )
+        url_match = re.search(r"(https?://[^\s]+|@[A-Za-z0-9_]{5,32})", target_raw)
         if not url_match:
-            # Slot kosong (tidak ada link)
             continue
 
         target = url_match.group(1).strip()
@@ -142,43 +108,21 @@ def parse_barter_list(text: str) -> List[Dict[str, Any]]:
             "invite_hash": invite_hash,
             "public_username": public_username,
         })
-
     return slots
 
 
 def parse_barter_sections(text: str) -> List[Dict[str, Any]]:
-    """Parse multiple channel sections dari satu pesan list barter.
-
-    Format:
-    NAMA_CHANNEL link -XXk
-    02-04 = ...
-    ...
-
-    NAMA_CHANNEL_2 link -XXk
-    02-04 = ...
-    """
+    """Parse multiple channel sections dari satu pesan."""
     sections: List[Dict[str, Any]] = []
-
-    # Split berdasarkan baris yang mengandung link channel + member count
-    # Pattern: nama channel diikuti link t.me dan -XXk
-    header_pattern = re.compile(
-        r"^([A-Za-z0-9_ ]+)\s+((?:https?://)?t\.me/[^\s]+)\s+.*?-\d+k",
-        re.IGNORECASE | re.MULTILINE,
-    )
-
-    # Coba split per section
     parts = re.split(r"\n(?=[A-Z].*?t\.me.*?-\d+k)", text.strip())
 
     for part in parts:
         part = part.strip()
         if not part:
             continue
-
-        # Coba extract header
         first_line = part.split("\n")[0].strip()
         channel_name = ""
         channel_link = ""
-
         header_m = re.match(r"(.+?)\s+((?:https?://)?t\.me/[^\s]+)", first_line)
         if header_m:
             channel_name = header_m.group(1).strip()
@@ -187,84 +131,65 @@ def parse_barter_sections(text: str) -> List[Dict[str, Any]]:
         slots = parse_barter_list(part)
         if slots:
             sections.append({
-                "channel_name": channel_name or "Unknown",
+                "channel_name": channel_name or "Barter",
                 "channel_link": channel_link,
                 "slots": slots,
             })
 
-    # Fallback: kalau tidak ada section header, treat seluruh text sebagai 1 section
     if not sections:
         slots = parse_barter_list(text)
         if slots:
-            sections.append({
-                "channel_name": "Barter",
-                "channel_link": "",
-                "slots": slots,
-            })
-
+            sections.append({"channel_name": "Barter", "channel_link": "", "slots": slots})
     return sections
 
 
 def is_barter_list_message(text: str) -> bool:
-    """Deteksi apakah pesan berisi list barter berdasarkan format XX-XX = link."""
+    """Deteksi apakah pesan berisi list barter (minimal 3 slot)."""
     if not text:
         return False
     slot_pattern = re.compile(r"\d{1,2}\s*[-–]\s*\d{1,2}\s*=\s*\S+")
-    matches = slot_pattern.findall(text)
-    return len(matches) >= 3  # Minimal 3 slot untuk dianggap list barter
+    return len(slot_pattern.findall(text)) >= 3
 
 
 def slot_already_passed(hour_start: int, hour_end: int) -> bool:
-    """Cek apakah slot jam sudah lewat berdasarkan waktu sekarang WIB."""
-    now = now_wib()
-    current_hour = now.hour
-    # Slot 22-00 artinya end = 0 (besok), jadi kalau sekarang >= 22 sudah lewat
-    if hour_end == 0:
-        hour_end = 24
-    return current_hour >= hour_end
+    """Cek apakah slot jam sudah lewat."""
+    current_hour = now_wib().hour
+    end = hour_end if hour_end != 0 else 24
+    return current_hour >= end
 
 
 class BarterChecker:
-    """Userbot checker menggunakan Telethon."""
+    """Userbot checker — handle semua: detect list, join, scan, kirim laporan."""
 
     def __init__(self, api_id: int, api_hash: str, db):
         self.api_id = api_id
         self.api_hash = api_hash
         self.db = db
         self.client: Optional[TelegramClient] = None
-        self._connected = False
+        self._running = False
+        self._listener_task: Optional[asyncio.Task] = None
         self._phone_code_hash: Optional[str] = None
+        self._temp_client: Optional[TelegramClient] = None
+        self._temp_phone: Optional[str] = None
 
     async def _get_session_string(self) -> Optional[str]:
-        """Ambil session string dari MongoDB."""
         doc = await self.db.assistant_sessions.find_one({"_id": "active"})
-        if doc:
-            return doc.get("session_string")
-        return None
+        return doc.get("session_string") if doc else None
 
     async def _save_session_string(self, session_string: str, phone: str = ""):
-        """Simpan session string ke MongoDB."""
         await self.db.assistant_sessions.update_one(
             {"_id": "active"},
-            {"$set": {
-                "session_string": session_string,
-                "phone": phone,
-                "updated_at": datetime.now(timezone.utc),
-            }},
+            {"$set": {"session_string": session_string, "phone": phone,
+                      "updated_at": datetime.now(timezone.utc)}},
             upsert=True,
         )
 
     async def is_logged_in(self) -> bool:
-        """Cek apakah assistant sudah login dan session valid."""
         session_string = await self._get_session_string()
         if not session_string:
             return False
         try:
-            client = TelegramClient(
-                StringSession(session_string),
-                self.api_id,
-                self.api_hash,
-            )
+            client = TelegramClient(StringSession(session_string), self.api_id, self.api_hash)
             await client.connect()
             authorized = await client.is_user_authorized()
             await client.disconnect()
@@ -273,17 +198,11 @@ class BarterChecker:
             return False
 
     async def send_code(self, phone: str) -> Dict[str, Any]:
-        """Kirim OTP ke nomor HP untuk login."""
-        client = TelegramClient(
-            StringSession(),
-            self.api_id,
-            self.api_hash,
-        )
+        client = TelegramClient(StringSession(), self.api_id, self.api_hash)
         await client.connect()
         try:
             result = await client.send_code_request(phone)
             self._phone_code_hash = result.phone_code_hash
-            # Simpan client sementara untuk verify
             self._temp_client = client
             self._temp_phone = phone
             return {"ok": True, "phone_code_hash": result.phone_code_hash}
@@ -291,15 +210,15 @@ class BarterChecker:
             await client.disconnect()
             return {"ok": False, "error": str(exc)}
 
-    async def verify_code(self, phone: str, code: str, password: Optional[str] = None, phone_code_hash: Optional[str] = None) -> Dict[str, Any]:
-        """Verifikasi OTP dan simpan session."""
-        client = getattr(self, "_temp_client", None)
+    async def verify_code(self, phone: str, code: str,
+                          password: Optional[str] = None,
+                          phone_code_hash: Optional[str] = None) -> Dict[str, Any]:
+        client = self._temp_client
         if not client:
-            return {"ok": False, "error": "Kirim kode dulu sebelum verifikasi."}
-
+            return {"ok": False, "error": "Kirim kode dulu."}
         try:
-            hash_to_use = phone_code_hash or self._phone_code_hash
-            await client.sign_in(phone, code, phone_code_hash=hash_to_use)
+            h = phone_code_hash or self._phone_code_hash
+            await client.sign_in(phone, code, phone_code_hash=h)
         except Exception as exc:
             err = str(exc).lower()
             if "two" in err or "2fa" in err or "password" in err:
@@ -310,31 +229,25 @@ class BarterChecker:
                         await client.disconnect()
                         return {"ok": False, "error": f"Password 2FA salah: {exc2}"}
                 else:
-                    return {"ok": False, "error": "Akun ini memiliki 2FA. Masukkan password.", "need_2fa": True}
+                    return {"ok": False, "error": "Akun memiliki 2FA. Masukkan password.", "need_2fa": True}
             else:
                 await client.disconnect()
                 return {"ok": False, "error": str(exc)}
 
-        # Simpan session
         session_string = client.session.save()
         await self._save_session_string(session_string, phone)
         await client.disconnect()
-
         self._temp_client = None
         self._phone_code_hash = None
+        # Start listener setelah login
+        await self.start_listener()
         return {"ok": True, "message": "Login berhasil. Assistant aktif."}
 
     async def get_client(self) -> Optional[TelegramClient]:
-        """Dapatkan connected client dari saved session."""
         session_string = await self._get_session_string()
         if not session_string:
             return None
-
-        client = TelegramClient(
-            StringSession(session_string),
-            self.api_id,
-            self.api_hash,
-        )
+        client = TelegramClient(StringSession(session_string), self.api_id, self.api_hash)
         await client.connect()
         if not await client.is_user_authorized():
             await client.disconnect()
@@ -342,7 +255,7 @@ class BarterChecker:
         return client
 
     async def logout(self) -> Dict[str, Any]:
-        """Logout dan hapus session."""
+        await self.stop_listener()
         client = await self.get_client()
         if client:
             with suppress(Exception):
@@ -351,11 +264,40 @@ class BarterChecker:
         await self.db.assistant_sessions.delete_one({"_id": "active"})
         return {"ok": True, "message": "Assistant logged out."}
 
+    async def get_monitored_groups(self) -> List[int]:
+        """Ambil list group ID yang dimonitor dari MongoDB."""
+        docs = await self.db.barter_groups.find({}).to_list(length=100)
+        return [int(doc["chat_id"]) for doc in docs if doc.get("chat_id")]
+
+    async def add_monitored_group(self, chat_id: int, title: str = "") -> Dict[str, Any]:
+        await self.db.barter_groups.update_one(
+            {"chat_id": chat_id},
+            {"$set": {"chat_id": chat_id, "title": title,
+                      "updated_at": datetime.now(timezone.utc)},
+             "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+            upsert=True,
+        )
+        return {"ok": True, "message": f"Group {chat_id} ditambahkan."}
+
+    async def remove_monitored_group(self, chat_id: int) -> Dict[str, Any]:
+        await self.db.barter_groups.delete_one({"chat_id": chat_id})
+        return {"ok": True, "message": f"Group {chat_id} dihapus."}
+
+    async def get_bot_usernames(self) -> List[str]:
+        """Ambil semua username bot dari panel."""
+        rows = await self.db.bots.find(
+            {"username": {"$exists": True, "$ne": None}}, {"username": 1}
+        ).to_list(length=None)
+        usernames = []
+        for row in rows:
+            u = str(row.get("username") or "").strip().lstrip("@").lower()
+            if u:
+                usernames.append(u)
+        return usernames
+
     async def join_channel(self, client: TelegramClient, slot: Dict[str, Any]) -> Dict[str, Any]:
-        """Join channel dari invite hash atau username."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
-
         try:
             if invite_hash:
                 try:
@@ -368,8 +310,7 @@ class BarterChecker:
                 except UserAlreadyParticipantError:
                     pass
             else:
-                return {"ok": False, "error": "Tidak ada link/username valid"}
-
+                return {"ok": False, "error": "Tidak ada link valid"}
             return {"ok": True}
         except InviteHashExpiredError:
             return {"ok": False, "error": "Link expired"}
@@ -382,129 +323,90 @@ class BarterChecker:
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:100]}
 
-    async def scan_channel_for_bot_links(
-        self,
-        client: TelegramClient,
-        slot: Dict[str, Any],
-        bot_usernames: List[str],
-    ) -> Dict[str, Any]:
+    async def scan_channel(self, client: TelegramClient, slot: Dict[str, Any],
+                           bot_usernames: List[str]) -> Dict[str, Any]:
         """Scan 50 pesan terakhir di channel, cari link bot kita."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
-        target = slot.get("target", "")
-
         try:
-            # Resolve entity
             if public_username:
                 entity = await client.get_entity(public_username)
-            elif invite_hash:
-                # Untuk private channel yang sudah di-join, cari dari dialogs
+            else:
+                # Untuk private channel, coba get dari dialogs
                 entity = None
-                async for dialog in client.iter_dialogs(limit=200):
-                    if hasattr(dialog.entity, "username") and dialog.entity.username:
-                        continue
-                    # Match berdasarkan invite hash di entity
-                    entity = dialog.entity
-                    # Kita tidak bisa match exact invite hash ke entity,
-                    # jadi kita coba get_entity dari link
-                    break
-                # Fallback: coba resolve dari link langsung
-                if not entity:
+                async for dialog in client.iter_dialogs(limit=300):
+                    # Tidak ada cara pasti match invite hash ke entity
+                    # Kita rely pada fact bahwa kita baru saja join
+                    pass
+                # Fallback: coba join lagi (akan return entity)
+                if invite_hash:
                     try:
                         result = await client(ImportChatInviteRequest(invite_hash))
-                        entity = result.chats[0] if hasattr(result, "chats") else None
+                        if hasattr(result, "chats") and result.chats:
+                            entity = result.chats[0]
                     except UserAlreadyParticipantError:
-                        # Sudah join, cari dari recent messages
-                        pass
+                        # Sudah join, ambil dari recent dialogs
+                        async for dialog in client.iter_dialogs(limit=50):
+                            entity = dialog.entity
+                            break
                     except Exception:
                         pass
-
                 if not entity:
-                    return {
-                        "ok": False,
-                        "found": False,
-                        "error": "Tidak bisa resolve channel private",
-                    }
-            else:
-                return {"ok": False, "found": False, "error": "Tidak ada target valid"}
+                    return {"ok": False, "found": False, "error": "Gagal resolve channel"}
 
-            # Scan pesan
-            found_messages: List[Dict[str, Any]] = []
-            bot_patterns = [
-                re.compile(
+            # Build patterns untuk cari link bot
+            bot_patterns = []
+            for username in bot_usernames:
+                bot_patterns.append(re.compile(
                     rf"(?:https?://)?t\.me/{re.escape(username)}(?:\?start=\S+)?",
                     re.IGNORECASE,
-                )
-                for username in bot_usernames
-            ]
-            at_patterns = [
-                re.compile(rf"@{re.escape(username)}\b", re.IGNORECASE)
-                for username in bot_usernames
-            ]
+                ))
+                bot_patterns.append(re.compile(
+                    rf"@{re.escape(username)}\b", re.IGNORECASE,
+                ))
 
+            found_messages = []
             async for message in client.iter_messages(entity, limit=SCAN_MESSAGE_LIMIT):
                 text = message.text or message.message or ""
                 if not text:
                     continue
-
-                for pattern in bot_patterns + at_patterns:
+                for pattern in bot_patterns:
                     if pattern.search(text):
+                        post_time = message.date
+                        if post_time and post_time.tzinfo is None:
+                            post_time = post_time.replace(tzinfo=timezone.utc)
                         found_messages.append({
                             "message_id": message.id,
-                            "date": message.date,
+                            "date": post_time,
                             "views": getattr(message, "views", None),
-                            "text_preview": text[:100],
                         })
                         break
 
             if found_messages:
-                # Ambil yang paling baru
                 latest = found_messages[0]
-                post_time = latest["date"]
-                if post_time and post_time.tzinfo is None:
-                    post_time = post_time.replace(tzinfo=timezone.utc)
-                post_time_wib = post_time.astimezone(APP_TZ) if post_time else None
-
+                pt_wib = latest["date"].astimezone(APP_TZ) if latest["date"] else None
                 return {
-                    "ok": True,
-                    "found": True,
+                    "ok": True, "found": True,
                     "views": latest.get("views"),
-                    "post_time": post_time_wib,
-                    "post_time_str": post_time_wib.strftime("%H:%M WIB") if post_time_wib else "?",
+                    "post_time_str": pt_wib.strftime("%H:%M WIB") if pt_wib else "?",
                     "message_count": len(found_messages),
                 }
-            else:
-                return {
-                    "ok": True,
-                    "found": False,
-                    "views": None,
-                    "post_time": None,
-                }
+            return {"ok": True, "found": False}
 
         except ChannelPrivateError:
-            return {"ok": False, "found": False, "error": "Channel private, belum join"}
+            return {"ok": False, "found": False, "error": "Belum join / private"}
         except Exception as exc:
             return {"ok": False, "found": False, "error": str(exc)[:100]}
 
-    async def check_barter_list(
-        self,
-        sections: List[Dict[str, Any]],
-        bot_usernames: List[str],
-        only_passed_slots: bool = True,
-    ) -> List[Dict[str, Any]]:
-        """Cek semua slot di list barter.
-
-        Args:
-            sections: Hasil parse_barter_sections
-            bot_usernames: List username bot yang dicari
-            only_passed_slots: Jika True, hanya cek slot yang jam-nya sudah lewat
-        """
+    async def check_barter_list(self, sections: List[Dict[str, Any]],
+                                bot_usernames: List[str],
+                                only_passed_slots: bool = True) -> List[Dict[str, Any]]:
+        """Cek semua slot di list barter."""
         client = await self.get_client()
         if not client:
-            return [{"error": "Assistant belum login. Login dulu dari website."}]
+            return [{"error": "Assistant belum login."}]
 
         results: List[Dict[str, Any]] = []
-
         try:
             for section in sections:
                 section_result = {
@@ -512,115 +414,91 @@ class BarterChecker:
                     "channel_link": section.get("channel_link", ""),
                     "slots": [],
                 }
-
                 for slot in section.get("slots", []):
-                    # Skip slot yang belum waktunya (kalau mode realtime)
                     if only_passed_slots and not slot_already_passed(slot["hour_start"], slot["hour_end"]):
                         section_result["slots"].append({
-                            "slot": slot["slot"],
-                            "target": slot["target"],
-                            "status": "pending",
-                            "message": "Belum waktunya",
+                            "slot": slot["slot"], "target": slot["target"],
+                            "status": "pending", "message": "Belum waktunya",
                         })
                         continue
 
-                    # Join channel dulu
                     join_result = await self.join_channel(client, slot)
                     if not join_result.get("ok"):
                         section_result["slots"].append({
-                            "slot": slot["slot"],
-                            "target": slot["target"],
+                            "slot": slot["slot"], "target": slot["target"],
                             "status": "error",
                             "message": join_result.get("error", "Gagal join"),
                         })
                         await asyncio.sleep(JOIN_DELAY_SECONDS)
                         continue
 
-                    await asyncio.sleep(1)  # Jeda setelah join sebelum scan
+                    await asyncio.sleep(1)
+                    scan = await self.scan_channel(client, slot, bot_usernames)
 
-                    # Scan channel
-                    scan_result = await self.scan_channel_for_bot_links(client, slot, bot_usernames)
-
-                    if scan_result.get("found"):
+                    if scan.get("found"):
                         section_result["slots"].append({
-                            "slot": slot["slot"],
-                            "target": slot["target"],
+                            "slot": slot["slot"], "target": slot["target"],
                             "status": "found",
-                            "views": scan_result.get("views"),
-                            "post_time": scan_result.get("post_time_str"),
-                            "message": f"✅ Ditemukan | View: {scan_result.get('views') or '?'} | Posted: {scan_result.get('post_time_str', '?')}",
+                            "views": scan.get("views"),
+                            "post_time": scan.get("post_time_str"),
+                            "message": f"✅ | View: {scan.get('views') or '?'} | {scan.get('post_time_str', '?')}",
                         })
-                    elif scan_result.get("ok"):
+                    elif scan.get("ok"):
                         section_result["slots"].append({
-                            "slot": slot["slot"],
-                            "target": slot["target"],
+                            "slot": slot["slot"], "target": slot["target"],
                             "status": "not_found",
-                            "message": "❌ Link bot TIDAK ditemukan",
+                            "message": "❌ Link TIDAK ditemukan",
                         })
                     else:
                         section_result["slots"].append({
-                            "slot": slot["slot"],
-                            "target": slot["target"],
+                            "slot": slot["slot"], "target": slot["target"],
                             "status": "error",
-                            "message": f"⚠️ {scan_result.get('error', 'Gagal scan')}",
+                            "message": f"⚠️ {scan.get('error', 'Gagal')}",
                         })
-
                     await asyncio.sleep(JOIN_DELAY_SECONDS)
-
                 results.append(section_result)
         finally:
             await client.disconnect()
-
         return results
 
     def format_report(self, results: List[Dict[str, Any]], mode: str = "realtime") -> str:
-        """Format hasil cek menjadi teks laporan untuk dikirim ke group."""
+        """Format hasil cek menjadi teks laporan."""
         now = now_wib()
         header = f"📊 <b>Laporan Barter</b> — {now.strftime('%d/%m/%Y %H:%M WIB')}\n"
         header += f"Mode: {'🔄 Realtime' if mode == 'realtime' else '📋 Rekap Harian'}\n"
         header += "━━━━━━━━━━━━━━━━━━━━\n\n"
 
         body_parts: List[str] = []
-        total_found = 0
-        total_not_found = 0
-        total_error = 0
-        total_pending = 0
+        total_found = total_not_found = total_error = total_pending = 0
 
         for section in results:
             if section.get("error"):
                 body_parts.append(f"❌ Error: {section['error']}\n")
                 continue
 
-            section_header = f"📢 <b>{section.get('channel_name', 'Channel')}</b>\n"
+            sec_header = f"📢 <b>{section.get('channel_name', '')}</b>\n"
             if section.get("channel_link"):
-                section_header += f"    {section['channel_link']}\n"
-            section_header += "\n"
+                sec_header += f"    {section['channel_link']}\n"
 
             slot_lines: List[str] = []
             for slot in section.get("slots", []):
-                status = slot.get("status", "")
-                slot_text = slot.get("slot", "")
-                target = slot.get("target", "")
-                message = slot.get("message", "")
-
-                if status == "found":
+                st = slot.get("status", "")
+                if st == "found":
                     total_found += 1
                     emoji = "✅"
-                elif status == "not_found":
+                elif st == "not_found":
                     total_not_found += 1
                     emoji = "❌"
-                elif status == "pending":
+                elif st == "pending":
                     total_pending += 1
                     emoji = "⏳"
                 else:
                     total_error += 1
                     emoji = "⚠️"
+                slot_lines.append(f"{emoji} <b>{slot['slot']}</b> | {slot.get('message', '')}")
 
-                slot_lines.append(f"{emoji} <b>{slot_text}</b> | {message}")
+            body_parts.append(sec_header + "\n".join(slot_lines) + "\n")
 
-            body_parts.append(section_header + "\n".join(slot_lines) + "\n")
-
-        # Summary
         total = total_found + total_not_found + total_error + total_pending
         summary = "\n━━━━━━━━━━━━━━━━━━━━\n"
         summary += f"📈 <b>Summary:</b> {total_found}/{total} slot terisi\n"
@@ -632,3 +510,148 @@ class BarterChecker:
             summary += f"   ⏳ Belum waktunya: {total_pending}\n"
 
         return header + "\n".join(body_parts) + summary
+
+    async def _handle_group_message(self, event):
+        """Handler: detect list barter di group yang dimonitor."""
+        try:
+            text = event.message.text or event.message.message or ""
+            if not text or not is_barter_list_message(text):
+                return
+
+            chat_id = event.chat_id
+            monitored = await self.get_monitored_groups()
+            if chat_id not in monitored and -chat_id not in monitored:
+                return
+
+            logger.info("Barter list detected in group %s, checking...", chat_id)
+
+            bot_usernames = await self.get_bot_usernames()
+            if not bot_usernames:
+                logger.warning("No bot usernames found in panel, skipping barter check.")
+                return
+
+            sections = parse_barter_sections(text)
+            if not sections:
+                return
+
+            # Simpan list
+            await self.db.barter_lists.update_one(
+                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d")},
+                {"$set": {
+                    "chat_id": int(chat_id), "text": text[:4000],
+                    "sections": sections,
+                    "date": now_wib().strftime("%Y-%m-%d"),
+                    "updated_at": datetime.now(timezone.utc),
+                }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+                upsert=True,
+            )
+
+            # Cek slot yang sudah lewat
+            results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=True)
+            report = self.format_report(results, mode="realtime")
+
+            # Kirim laporan ke group via userbot
+            client = await self.get_client()
+            if client:
+                try:
+                    if len(report) <= 4000:
+                        await client.send_message(chat_id, report, parse_mode="html")
+                    else:
+                        parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
+                        for part in parts:
+                            await client.send_message(chat_id, part, parse_mode="html")
+                            await asyncio.sleep(0.5)
+                finally:
+                    await client.disconnect()
+
+        except Exception as exc:
+            logger.exception("Error handling barter list: %s", exc)
+
+    async def start_listener(self):
+        """Start userbot listener untuk auto-detect list barter di group."""
+        if self._running:
+            return
+        session_string = await self._get_session_string()
+        if not session_string:
+            return
+
+        self._running = True
+        self._listener_task = asyncio.create_task(self._run_listener(session_string))
+        logger.info("Assistant listener started.")
+
+    async def _run_listener(self, session_string: str):
+        """Long-running listener userbot."""
+        try:
+            client = TelegramClient(StringSession(session_string), self.api_id, self.api_hash)
+            await client.connect()
+            if not await client.is_user_authorized():
+                logger.warning("Assistant session expired.")
+                self._running = False
+                return
+
+            self.client = client
+
+            @client.on(events.NewMessage)
+            async def handler(event):
+                await self._handle_group_message(event)
+
+            logger.info("Assistant userbot listening for barter lists...")
+            await client.run_until_disconnected()
+        except asyncio.CancelledError:
+            pass
+        except Exception as exc:
+            logger.exception("Assistant listener error: %s", exc)
+        finally:
+            self._running = False
+            if self.client:
+                with suppress(Exception):
+                    await self.client.disconnect()
+                self.client = None
+
+    async def stop_listener(self):
+        """Stop userbot listener."""
+        if self._listener_task:
+            self._listener_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await self._listener_task
+            self._listener_task = None
+        if self.client:
+            with suppress(Exception):
+                await self.client.disconnect()
+            self.client = None
+        self._running = False
+        logger.info("Assistant listener stopped.")
+
+    async def run_daily_recap(self):
+        """Rekap harian: cek ulang semua list barter hari ini."""
+        today = now_wib().strftime("%Y-%m-%d")
+        lists = await self.db.barter_lists.find({"date": today}).to_list(length=50)
+        if not lists:
+            return
+
+        bot_usernames = await self.get_bot_usernames()
+        if not bot_usernames:
+            return
+
+        for barter_list in lists:
+            chat_id = barter_list.get("chat_id")
+            sections = barter_list.get("sections")
+            if not chat_id or not sections:
+                continue
+
+            results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=False)
+            report = self.format_report(results, mode="rekap")
+
+            client = await self.get_client()
+            if client:
+                try:
+                    if len(report) <= 4000:
+                        await client.send_message(int(chat_id), report, parse_mode="html")
+                    else:
+                        parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
+                        for part in parts:
+                            await client.send_message(int(chat_id), part, parse_mode="html")
+                            await asyncio.sleep(0.5)
+                finally:
+                    await client.disconnect()
+            await asyncio.sleep(2)
