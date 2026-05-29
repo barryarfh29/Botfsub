@@ -328,22 +328,37 @@ class BarterChecker:
         return usernames
 
     async def join_channel(self, client: TelegramClient, slot: Dict[str, Any]) -> Dict[str, Any]:
+        """Join channel hanya kalau belum member. Kalau sudah, skip."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
         try:
-            if invite_hash:
+            if public_username:
+                # Cek dulu apakah sudah join
                 try:
-                    await client(ImportChatInviteRequest(invite_hash))
-                except UserAlreadyParticipantError:
-                    pass
-            elif public_username:
+                    entity = await client.get_entity(public_username)
+                    # Kalau berhasil get_entity, berarti sudah bisa akses (sudah join)
+                    return {"ok": True, "entity": entity}
+                except Exception:
+                    # Belum join, coba join
+                    try:
+                        await client(JoinChannelRequest(public_username))
+                        entity = await client.get_entity(public_username)
+                        return {"ok": True, "entity": entity}
+                    except UserAlreadyParticipantError:
+                        entity = await client.get_entity(public_username)
+                        return {"ok": True, "entity": entity}
+            elif invite_hash:
+                # Private channel: coba import invite
                 try:
-                    await client(JoinChannelRequest(public_username))
+                    result = await client(ImportChatInviteRequest(invite_hash))
+                    if hasattr(result, "chats") and result.chats:
+                        return {"ok": True, "entity": result.chats[0]}
+                    return {"ok": True, "entity": None}
                 except UserAlreadyParticipantError:
-                    pass
+                    # Sudah join — entity harus dicari dari dialogs
+                    return {"ok": True, "entity": None, "already_joined": True}
             else:
                 return {"ok": False, "error": "Tidak ada link valid"}
-            return {"ok": True}
         except InviteHashExpiredError:
             return {"ok": False, "error": "Link expired"}
         except InviteHashInvalidError:
@@ -351,38 +366,57 @@ class BarterChecker:
         except ChannelPrivateError:
             return {"ok": False, "error": "Channel private/banned"}
         except FloodWaitError as exc:
+            # Kalau flood, tunggu dan retry sekali
+            if exc.seconds <= 30:
+                await asyncio.sleep(exc.seconds + 1)
+                return await self.join_channel(client, slot)
             return {"ok": False, "error": f"Flood wait {exc.seconds}s"}
         except Exception as exc:
             return {"ok": False, "error": str(exc)[:100]}
 
+    async def _resolve_private_entity(self, client: TelegramClient, invite_hash: str):
+        """Resolve entity private channel dari dialogs setelah sudah join."""
+        # Tunggu sebentar agar Telegram sync dialogs
+        await asyncio.sleep(1)
+        # Cari dari dialogs — match berdasarkan invite hash di full_channel info
+        # Pendekatan: ambil semua channel/supergroup dari dialogs, coba iter_messages masing-masing
+        # Tapi ini terlalu lambat. Pendekatan lebih baik: gunakan get_messages dari peer
+        # Solusi paling reliable: coba resolve dari link langsung
+        try:
+            from telethon.tl.functions.messages import CheckChatInviteRequest
+            invite_info = await client(CheckChatInviteRequest(invite_hash))
+            if hasattr(invite_info, "chat") and invite_info.chat:
+                return invite_info.chat
+        except Exception:
+            pass
+
+        # Fallback: scan recent dialogs dan cari channel yang baru di-join
+        async for dialog in client.iter_dialogs(limit=30):
+            ent = dialog.entity
+            if hasattr(ent, "broadcast") or hasattr(ent, "megagroup"):
+                # Test apakah bisa baca pesan
+                try:
+                    msgs = await client.get_messages(ent, limit=1)
+                    if msgs:
+                        return ent
+                except Exception:
+                    continue
+        return None
+
     async def scan_channel(self, client: TelegramClient, slot: Dict[str, Any],
                            bot_usernames: List[str],
-                           content_links: Optional[List[str]] = None) -> Dict[str, Any]:
+                           content_links: Optional[List[str]] = None,
+                           entity=None) -> Dict[str, Any]:
         """Scan pesan di channel, cari link bot atau exact link dari group konten."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
         try:
-            entity = None
-            if public_username:
-                entity = await client.get_entity(public_username)
-            elif invite_hash:
-                # Untuk private channel: setelah join, ambil entity dari checkJoinResult
-                # atau coba resolve via invite hash
-                try:
-                    result = await client(ImportChatInviteRequest(invite_hash))
-                    if hasattr(result, "chats") and result.chats:
-                        entity = result.chats[0]
-                except UserAlreadyParticipantError:
-                    # Sudah join — cari dari dialogs terbaru
-                    await asyncio.sleep(1)
-                    async for dialog in client.iter_dialogs(limit=100):
-                        # Ambil channel/supergroup terbaru yang baru di-join
-                        ent = dialog.entity
-                        if hasattr(ent, "megagroup") or hasattr(ent, "broadcast"):
-                            entity = ent
-                            break
-                except Exception:
-                    pass
+            # Entity bisa sudah di-pass dari join_channel
+            if not entity:
+                if public_username:
+                    entity = await client.get_entity(public_username)
+                elif invite_hash:
+                    entity = await self._resolve_private_entity(client, invite_hash)
 
             if not entity:
                 return {"ok": False, "found": False, "error": "Gagal resolve channel"}
@@ -477,7 +511,8 @@ class BarterChecker:
                         continue
 
                     await asyncio.sleep(1)
-                    scan = await self.scan_channel(client, slot, bot_usernames, content_links)
+                    scan = await self.scan_channel(client, slot, bot_usernames, content_links,
+                                                   entity=join_result.get("entity"))
 
                     if scan.get("found"):
                         section_result["slots"].append({
