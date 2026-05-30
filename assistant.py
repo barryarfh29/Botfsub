@@ -872,21 +872,8 @@ class BarterChecker:
             pass  # Timer di-cancel karena ada list baru masuk
 
     async def _process_batch(self, chat_id: int, items: List[Dict[str, Any]]):
-        """Proses batch: cek semua list, lalu kirim semua detail berurutan."""
+        """Proses batch: cek list satu per satu dengan live-edit, kirim detail berurutan."""
         try:
-            # Kirim pesan progress
-            total_slots = sum(
-                len(s) for item in items for sec in item["sections"] for s in [sec.get("slots", [])]
-            )
-            live_msg = None
-            if self.client:
-                with suppress(Exception):
-                    live_msg = await self.client.send_message(
-                        chat_id,
-                        f"⏳ <b>Mengecek {len(items)} list ({total_slots} slot total)...</b>\n\n🔄 Sedang scan channel...",
-                        parse_mode="html",
-                    )
-
             # Simpan semua list ke MongoDB
             for item in items:
                 await self.db.barter_lists.update_one(
@@ -902,55 +889,126 @@ class BarterChecker:
                     upsert=True,
                 )
 
-            # Cek semua list dan kumpulkan hasil
-            all_reports: List[str] = []
-            all_msg_ids: List[int] = []
-            worker = self._get_worker_client()
-
+            # Proses setiap list satu per satu dengan live-edit
             for item in items:
-                bot_usernames = item["bot_usernames"]
-                sections = item["sections"]
-                content_links = await self.get_content_links()
-
-                results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=False)
-                report = self.format_report(results, mode="realtime")
-                all_reports.append(report)
-                all_msg_ids.append(item["msg_id"])
-
-                # Update DB dengan hasil
-                await self.db.barter_lists.update_one(
-                    {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": item["msg_id"]},
-                    {"$set": {"last_results": results, "monitoring": True}},
-                )
-
-            # Hapus pesan progress
-            if live_msg and self.client:
-                with suppress(Exception):
-                    await self.client.delete_messages(chat_id, [live_msg.id])
-
-            # Kirim semua detail berurutan
-            if self.client:
-                for i, report in enumerate(all_reports):
-                    reply_to = all_msg_ids[i] if all_msg_ids[i] else None
-                    if len(report) <= 4000:
-                        with suppress(Exception):
-                            sent = await self.client.send_message(
-                                chat_id, report, parse_mode="html", reply_to=reply_to)
-                            # Simpan report_message_id
-                            await self.db.barter_lists.update_one(
-                                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": all_msg_ids[i]},
-                                {"$set": {"report_message_id": sent.id}},
-                            )
-                    else:
-                        parts = [report[j:j + 4000] for j in range(0, len(report), 4000)]
-                        for part in parts:
-                            with suppress(Exception):
-                                await self.client.send_message(chat_id, part, parse_mode="html")
-                            await asyncio.sleep(0.5)
-                    await asyncio.sleep(1)
+                await self._process_single_list_live(chat_id, item)
+                await asyncio.sleep(1)
 
         except Exception as exc:
             logger.exception("Error processing batch for group %s: %s", chat_id, exc)
+
+    async def _process_single_list_live(self, chat_id: int, item: Dict[str, Any]):
+        """Proses 1 list dengan live-edit: kirim 1 pesan, edit per slot, jadi laporan final."""
+        try:
+            sections = item["sections"]
+            bot_usernames = item["bot_usernames"]
+            msg_id = item["msg_id"]
+            content_links = await self.get_content_links()
+            worker = self._get_worker_client()
+
+            if not worker:
+                logger.warning("No worker client available.")
+                return
+
+            total_slots = sum(len(s.get("slots", [])) for s in sections)
+
+            # Kirim 1 pesan awal (akan di-edit terus)
+            live_msg = None
+            if self.client:
+                with suppress(Exception):
+                    live_msg = await self.client.send_message(
+                        chat_id,
+                        f"🔄 <b>Checking... (0/{total_slots})</b>",
+                        parse_mode="html",
+                        reply_to=msg_id,
+                    )
+
+            all_results: List[Dict[str, Any]] = []
+            checked_count = 0
+
+            for section in sections:
+                section_result = {
+                    "channel_name": section.get("channel_name", ""),
+                    "channel_link": section.get("channel_link", ""),
+                    "slots": [],
+                }
+                for slot in section.get("slots", []):
+                    join_result = await self.join_channel(worker, slot)
+                    if not join_result.get("ok"):
+                        section_result["slots"].append({
+                            "slot": slot["slot"], "target": slot["target"],
+                            "status": "error",
+                            "message": f"⚠️ {join_result.get('error', 'Gagal join')}",
+                        })
+                    else:
+                        await asyncio.sleep(1)
+                        scan = await self.scan_channel(worker, slot, bot_usernames, content_links,
+                                                       entity=join_result.get("entity"))
+                        if scan.get("found"):
+                            section_result["slots"].append({
+                                "slot": slot["slot"], "target": slot["target"],
+                                "status": "found",
+                                "views": scan.get("views"),
+                                "post_time": scan.get("post_time_str"),
+                                "message": f"✅ | View: {scan.get('views') or '?'} | {scan.get('post_time_str', '?')}",
+                            })
+                        elif scan.get("ok"):
+                            section_result["slots"].append({
+                                "slot": slot["slot"], "target": slot["target"],
+                                "status": "not_found",
+                                "message": "❌ Konten tidak ada",
+                            })
+                        else:
+                            section_result["slots"].append({
+                                "slot": slot["slot"], "target": slot["target"],
+                                "status": "error",
+                                "message": f"⚠️ {scan.get('error', 'Gagal')}",
+                            })
+
+                    checked_count += 1
+
+                    # Live edit progress
+                    if live_msg and self.client:
+                        progress_results = all_results + [section_result]
+                        progress_report = self.format_report(progress_results, mode="realtime")
+                        progress_text = f"🔄 <b>Checking... ({checked_count}/{total_slots})</b>\n\n{progress_report}"
+                        if len(progress_text) <= 4000:
+                            with suppress(Exception):
+                                await self.client.edit_message(chat_id, live_msg.id, progress_text, parse_mode="html")
+
+                    await asyncio.sleep(JOIN_DELAY_SECONDS)
+
+                all_results.append(section_result)
+
+            # Final edit: laporan lengkap (pesan yang sama, bukan pesan baru)
+            final_report = self.format_report(all_results, mode="realtime")
+            if live_msg and self.client:
+                if len(final_report) <= 4000:
+                    with suppress(Exception):
+                        await self.client.edit_message(chat_id, live_msg.id, final_report, parse_mode="html")
+                else:
+                    # Terlalu panjang — hapus pesan lama, kirim baru
+                    with suppress(Exception):
+                        await self.client.delete_messages(chat_id, [live_msg.id])
+                    parts = [final_report[i:i + 4000] for i in range(0, len(final_report), 4000)]
+                    for part in parts:
+                        with suppress(Exception):
+                            await self.client.send_message(chat_id, part, parse_mode="html")
+                        await asyncio.sleep(0.5)
+
+            # Simpan hasil ke DB
+            report_id = live_msg.id if live_msg else None
+            await self.db.barter_lists.update_one(
+                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": msg_id},
+                {"$set": {
+                    "report_message_id": report_id,
+                    "last_results": all_results,
+                    "monitoring": True,
+                }},
+            )
+
+        except Exception as exc:
+            logger.exception("Error processing single list live for group %s: %s", chat_id, exc)
 
     async def _process_barter_check(self, chat_id: int, msg_id: int, sender_id,
                                      text: str, sections: List[Dict[str, Any]],
