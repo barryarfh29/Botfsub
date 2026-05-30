@@ -989,7 +989,7 @@ class BarterChecker:
         logger.info("Assistant listener stopped.")
 
     async def run_daily_recap(self):
-        """Rekap harian: cek ulang semua list barter hari ini."""
+        """Rekap harian: cek ulang semua list barter hari ini. Hapus pesan realtime lama, ganti dengan rekap."""
         today = now_wib().strftime("%Y-%m-%d")
         lists = await self.db.barter_lists.find({"date": today}).to_list(length=50)
         if not lists:
@@ -1002,6 +1002,7 @@ class BarterChecker:
         for barter_list in lists:
             chat_id = barter_list.get("chat_id")
             sections = barter_list.get("sections")
+            report_msg_id = barter_list.get("report_message_id")
             if not chat_id or not sections:
                 continue
 
@@ -1012,6 +1013,12 @@ class BarterChecker:
             if client:
                 shared = self._is_shared_client(client)
                 try:
+                    # Hapus pesan realtime lama kalau ada
+                    if report_msg_id:
+                        with suppress(Exception):
+                            await client.delete_messages(int(chat_id), [int(report_msg_id)])
+
+                    # Kirim rekap baru
                     if len(report) <= 4000:
                         await client.send_message(int(chat_id), report, parse_mode="html")
                     else:
