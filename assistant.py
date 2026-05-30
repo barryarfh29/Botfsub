@@ -230,17 +230,32 @@ class BarterChecker:
             logger.info("Loaded %d extra accounts for rotation.", len(self._extra_clients))
 
     def _get_available_client(self) -> Optional[TelegramClient]:
-        """Get client yang tidak sedang flood. Prioritas: self.client, lalu extra."""
+        """Get client yang tidak sedang flood. Prioritas: extra dulu, lalu main."""
         now_ts = time.time()
-        # Cek main client
-        if self.client and self._flooded_until.get(0, 0) <= now_ts:
-            return self.client
-        # Cek extra clients
+        # Prioritas: extra clients dulu (agar main tidak kena flood dari join/scan)
         for i, client in enumerate(self._extra_clients, start=1):
             if self._flooded_until.get(i, 0) <= now_ts:
                 return client
-        # Semua flood — return main client (akan kena flood tapi at least ada fallback)
+        # Fallback ke main client kalau tidak ada extra
+        if self.client and self._flooded_until.get(0, 0) <= now_ts:
+            return self.client
+        # Semua flood — return extra pertama atau main
+        if self._extra_clients:
+            return self._extra_clients[0]
         return self.client
+
+    def _get_worker_client(self) -> Optional[TelegramClient]:
+        """Get client khusus untuk join/scan channel (hindari pakai main client).
+        Main client hanya dipakai kalau tidak ada extra sama sekali."""
+        now_ts = time.time()
+        # Pakai extra clients untuk kerja berat
+        for i, client in enumerate(self._extra_clients, start=1):
+            if self._flooded_until.get(i, 0) <= now_ts:
+                return client
+        # Tidak ada extra yang available — fallback ke main
+        if self.client and self._flooded_until.get(0, 0) <= now_ts:
+            return self.client
+        return self._extra_clients[0] if self._extra_clients else self.client
 
     def _mark_flooded(self, client: TelegramClient, seconds: int):
         """Tandai client sebagai flooded."""
@@ -424,8 +439,8 @@ class BarterChecker:
         if cache_key and self._channel_errors.get(cache_key, 0) >= 3:
             return {"ok": False, "error": "Blacklisted (error 3x+)"}
 
-        # Pilih client yang tidak flood
-        active_client = self._get_available_client() or client
+        # Pilih worker client (extra dulu, main hanya fallback)
+        active_client = self._get_worker_client() or client
 
         try:
             if public_username:
@@ -650,14 +665,14 @@ class BarterChecker:
     async def check_barter_list(self, sections: List[Dict[str, Any]],
                                 bot_usernames: List[str],
                                 only_passed_slots: bool = True) -> List[Dict[str, Any]]:
-        """Cek semua slot di list barter."""
-        client = await self.get_client()
-        if not client:
-            return [{"error": "Assistant belum login."}]
+        """Cek semua slot di list barter. Pakai worker client untuk join/scan."""
+        # Worker client untuk join/scan (extra akun kalau ada)
+        worker = self._get_worker_client()
+        if not worker:
+            return [{"error": "Tidak ada akun tersedia untuk cek."}]
 
         # Ambil link konten spesifik dari group konten
         content_links = await self.get_content_links()
-        shared = self._is_shared_client(client)
 
         results: List[Dict[str, Any]] = []
         try:
@@ -675,7 +690,7 @@ class BarterChecker:
                         })
                         continue
 
-                    join_result = await self.join_channel(client, slot)
+                    join_result = await self.join_channel(worker, slot)
                     if not join_result.get("ok"):
                         section_result["slots"].append({
                             "slot": slot["slot"], "target": slot["target"],
@@ -686,7 +701,7 @@ class BarterChecker:
                         continue
 
                     await asyncio.sleep(1)
-                    scan = await self.scan_channel(client, slot, bot_usernames, content_links,
+                    scan = await self.scan_channel(worker, slot, bot_usernames, content_links,
                                                    entity=join_result.get("entity"))
 
                     if scan.get("found"):
@@ -711,9 +726,8 @@ class BarterChecker:
                         })
                     await asyncio.sleep(JOIN_DELAY_SECONDS)
                 results.append(section_result)
-        finally:
-            if not shared:
-                await client.disconnect()
+        except Exception:
+            pass
         return results
 
     def format_report(self, results: List[Dict[str, Any]], mode: str = "realtime") -> str:
@@ -867,11 +881,12 @@ class BarterChecker:
                 upsert=True,
             )
 
-            # Cek slot satu per satu menggunakan self.client
+            # Cek slot satu per satu — pakai worker client untuk join/scan
             content_links = await self.get_content_links()
+            worker = self._get_worker_client()
 
-            if not self.client:
-                logger.warning("No active client for barter check, skipping.")
+            if not worker:
+                logger.warning("No worker client for barter check, skipping.")
                 return
 
             all_results: List[Dict[str, Any]] = []
@@ -891,7 +906,7 @@ class BarterChecker:
                         })
                         continue
 
-                    join_result = await self.join_channel(self.client, slot)
+                    join_result = await self.join_channel(worker, slot)
                     if not join_result.get("ok"):
                         section_result["slots"].append({
                             "slot": slot["slot"], "target": slot["target"],
@@ -900,7 +915,7 @@ class BarterChecker:
                         })
                     else:
                         await asyncio.sleep(1)
-                        scan = await self.scan_channel(self.client, slot, bot_usernames, content_links,
+                        scan = await self.scan_channel(worker, slot, bot_usernames, content_links,
                                                        entity=join_result.get("entity"))
                         if scan.get("found"):
                             section_result["slots"].append({
