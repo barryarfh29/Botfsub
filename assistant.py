@@ -501,8 +501,31 @@ class BarterChecker:
             await asyncio.sleep(seconds + 1)
             return await self.join_channel(flooded_client, slot)
 
-        # Flood terlalu lama — report error
+        # Flood terlalu lama, semua akun kena — kirim notifikasi ke group
+        await self._notify_flood_to_groups(seconds)
         return {"ok": False, "error": f"Flood wait {seconds}s"}
+
+    async def _notify_flood_to_groups(self, seconds: int):
+        """Kirim notifikasi flood ke group yang dimonitor (hanya 1x per flood period)."""
+        now_ts = time.time()
+        # Cegah spam: hanya kirim 1x per 10 menit
+        last_notif = getattr(self, "_last_flood_notif", 0)
+        if now_ts - last_notif < 600:
+            return
+        self._last_flood_notif = now_ts
+
+        minutes = (seconds + 59) // 60
+        msg = (
+            f"⚠️ <b>Semua akun kena flood wait.</b>\n"
+            f"Cek ulang akan dilanjutkan dalam ~{minutes} menit.\n\n"
+            f"💡 Tambah extra account di panel untuk mengurangi flood."
+        )
+        monitored = await self.get_monitored_groups()
+        if self.client and monitored:
+            for chat_id in monitored[:3]:  # max 3 group agar tidak spam
+                with suppress(Exception):
+                    await self.client.send_message(int(chat_id), msg, parse_mode="html")
+                    await asyncio.sleep(1)
 
     async def _resolve_private_entity(self, client: TelegramClient, invite_hash: str):
         """Resolve entity private channel dari dialogs setelah sudah join."""
