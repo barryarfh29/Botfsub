@@ -180,6 +180,9 @@ class BarterChecker:
         # key = cache_key (invite_hash/username), value = error count
         self._channel_errors: Dict[str, int] = {}
         BLACKLIST_THRESHOLD = 3  # skip setelah 3x error berturut-turut
+        # Batch: kumpulkan list yang masuk dalam 30 detik sebelum proses
+        self._pending_lists: Dict[int, List[Dict[str, Any]]] = {}  # chat_id -> list of pending items
+        self._batch_tasks: Dict[int, asyncio.Task] = {}  # chat_id -> batch timer task
 
     async def _get_session_string(self) -> Optional[str]:
         doc = await self.db.assistant_sessions.find_one({"_id": "active"})
@@ -832,18 +835,122 @@ class BarterChecker:
             if not sections:
                 return
 
-            # Jalankan proses cek di background task agar tidak blocking handler
-            asyncio.create_task(self._process_barter_check(
-                chat_id=chat_id,
-                msg_id=event.message.id,
-                sender_id=event.sender_id,
-                text=text,
-                sections=sections,
-                bot_usernames=bot_usernames,
-            ))
+            # Batch: kumpulkan list, tunggu 30 detik sebelum proses
+            item = {
+                "chat_id": chat_id,
+                "msg_id": event.message.id,
+                "sender_id": event.sender_id,
+                "text": text,
+                "sections": sections,
+                "bot_usernames": bot_usernames,
+            }
+
+            if chat_id not in self._pending_lists:
+                self._pending_lists[chat_id] = []
+            self._pending_lists[chat_id].append(item)
+
+            # Cancel timer lama, mulai timer baru (30 detik)
+            if chat_id in self._batch_tasks:
+                self._batch_tasks[chat_id].cancel()
+            self._batch_tasks[chat_id] = asyncio.create_task(self._batch_timer(chat_id))
 
         except Exception as exc:
             logger.exception("Error handling barter list: %s", exc)
+
+    async def _batch_timer(self, chat_id: int):
+        """Tunggu 30 detik. Kalau tidak ada list baru, proses semua pending lists."""
+        try:
+            await asyncio.sleep(30)
+            # Ambil semua pending lists untuk chat ini
+            items = self._pending_lists.pop(chat_id, [])
+            self._batch_tasks.pop(chat_id, None)
+            if not items:
+                return
+            # Proses semua list secara berurutan, kirim semua detail setelah selesai
+            asyncio.create_task(self._process_batch(chat_id, items))
+        except asyncio.CancelledError:
+            pass  # Timer di-cancel karena ada list baru masuk
+
+    async def _process_batch(self, chat_id: int, items: List[Dict[str, Any]]):
+        """Proses batch: cek semua list, lalu kirim semua detail berurutan."""
+        try:
+            # Kirim pesan progress
+            total_slots = sum(
+                len(s) for item in items for sec in item["sections"] for s in [sec.get("slots", [])]
+            )
+            live_msg = None
+            if self.client:
+                with suppress(Exception):
+                    live_msg = await self.client.send_message(
+                        chat_id,
+                        f"⏳ <b>Mengecek {len(items)} list ({total_slots} slot total)...</b>\n\n🔄 Sedang scan channel...",
+                        parse_mode="html",
+                    )
+
+            # Simpan semua list ke MongoDB
+            for item in items:
+                await self.db.barter_lists.update_one(
+                    {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": item["msg_id"]},
+                    {"$set": {
+                        "chat_id": int(chat_id), "text": item["text"][:4000],
+                        "sections": item["sections"],
+                        "sender_id": item["sender_id"],
+                        "message_id": item["msg_id"],
+                        "date": now_wib().strftime("%Y-%m-%d"),
+                        "updated_at": datetime.now(timezone.utc),
+                    }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
+                    upsert=True,
+                )
+
+            # Cek semua list dan kumpulkan hasil
+            all_reports: List[str] = []
+            all_msg_ids: List[int] = []
+            worker = self._get_worker_client()
+
+            for item in items:
+                bot_usernames = item["bot_usernames"]
+                sections = item["sections"]
+                content_links = await self.get_content_links()
+
+                results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=False)
+                report = self.format_report(results, mode="realtime")
+                all_reports.append(report)
+                all_msg_ids.append(item["msg_id"])
+
+                # Update DB dengan hasil
+                await self.db.barter_lists.update_one(
+                    {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": item["msg_id"]},
+                    {"$set": {"last_results": results, "monitoring": True}},
+                )
+
+            # Hapus pesan progress
+            if live_msg and self.client:
+                with suppress(Exception):
+                    await self.client.delete_messages(chat_id, [live_msg.id])
+
+            # Kirim semua detail berurutan
+            if self.client:
+                for i, report in enumerate(all_reports):
+                    reply_to = all_msg_ids[i] if all_msg_ids[i] else None
+                    if len(report) <= 4000:
+                        with suppress(Exception):
+                            sent = await self.client.send_message(
+                                chat_id, report, parse_mode="html", reply_to=reply_to)
+                            # Simpan report_message_id
+                            await self.db.barter_lists.update_one(
+                                {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": all_msg_ids[i]},
+                                {"$set": {"report_message_id": sent.id}},
+                            )
+                    else:
+                        parts = [report[j:j + 4000] for j in range(0, len(report), 4000)]
+                        for part in parts:
+                            with suppress(Exception):
+                                await self.client.send_message(chat_id, part, parse_mode="html")
+                            await asyncio.sleep(0.5)
+                    await asyncio.sleep(1)
+
+        except Exception as exc:
+            logger.exception("Error processing batch for group %s: %s", chat_id, exc)
 
     async def _process_barter_check(self, chat_id: int, msg_id: int, sender_id,
                                      text: str, sections: List[Dict[str, Any]],
@@ -1190,26 +1297,37 @@ class BarterChecker:
                                     raise
                             await asyncio.sleep(0.5)
 
-                    # Tag admin jika ada slot not_found — juga reply ke list asli
-                    not_found_slots: List[str] = []
+                    # Tag admin jika ada slot not_found — kelompokkan per channel
+                    not_found_by_channel: Dict[str, List[str]] = {}
                     for section in results:
+                        ch_name = section.get("channel_name", "Barter")
+                        ch_link = section.get("channel_link", "")
+                        ch_label = f"{ch_name} {ch_link}".strip() if ch_name != "Barter" else ""
                         for slot in section.get("slots", []):
                             if slot.get("status") == "not_found":
                                 s = slot.get("slot", "?")
-                                if s not in not_found_slots:
-                                    not_found_slots.append(s)
+                                key = ch_label or "Channel"
+                                if key not in not_found_by_channel:
+                                    not_found_by_channel[key] = []
+                                if s not in not_found_by_channel[key]:
+                                    not_found_by_channel[key].append(s)
 
-                    if not_found_slots:
+                    if not_found_by_channel:
                         sender_id = barter_list.get("sender_id")
                         if sender_id:
-                            slot_list_str = "\n".join(f"• {s}" for s in not_found_slots)
+                            total_nf = sum(len(v) for v in not_found_by_channel.values())
                             tag_msg = (
                                 f"⚠️ <a href=\"tg://user?id={sender_id}\">Admin</a>, "
-                                f"ada {len(not_found_slots)} slot yang belum diposting lawan barter:\n\n"
-                                f"{slot_list_str}\n\n"
-                                f"🔔 Tolong tanyakan ke lawan barter."
+                                f"ada {total_nf} slot yang belum diposting lawan barter:\n\n"
                             )
-                            await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
+                            for ch_label, slots in not_found_by_channel.items():
+                                tag_msg += f"📢 <b>{ch_label}</b>\n"
+                                for s in slots:
+                                    tag_msg += f"• {s}\n"
+                                tag_msg += "\n"
+                            tag_msg += "🔔 Tolong tanyakan ke lawan barter."
+                            with suppress(Exception):
+                                await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
                 finally:
                     if not shared:
                         await client.disconnect()
