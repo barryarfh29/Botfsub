@@ -4179,6 +4179,7 @@ async def assistant_reset(_: bool = Depends(require_admin), __=Depends(require_d
     # Clear join cache dan flood cache
     barter_checker._joined_channels.clear()
     barter_checker._flooded_until.clear()
+    barter_checker._channel_errors.clear()
     # Restart scheduler agar tidak stuck di "tunggu besok"
     global _barter_scheduler_task
     if _barter_scheduler_task:
@@ -4411,6 +4412,19 @@ async def _barter_scheduler():
                 # Kalau rekap sudah done, tunggu besok
                 # Kalau belum ada list, tetap loop (tunggu list masuk)
                 if recap_done:
+                    # Ringkasan mingguan: kirim setiap Minggu malam setelah rekap
+                    if now.weekday() == 6:  # 6 = Sunday
+                        weekly_flag = await db.barter_recap_flags.find_one({"_id": f"weekly_{today}"})
+                        if not weekly_flag and barter_checker:
+                            with suppress(Exception):
+                                await barter_checker.run_weekly_summary()
+                                await db.barter_recap_flags.update_one(
+                                    {"_id": f"weekly_{today}"},
+                                    {"$set": {"done": True, "at": datetime.now(timezone.utc)}},
+                                    upsert=True,
+                                )
+                                logger.info("Barter scheduler: weekly summary sent.")
+
                     from datetime import timedelta
                     tomorrow = now.replace(hour=0, minute=5, second=0, microsecond=0) + timedelta(days=1)
                     wait = (tomorrow - now).total_seconds()

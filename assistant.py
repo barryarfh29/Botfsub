@@ -176,6 +176,10 @@ class BarterChecker:
         # Multi-account: extra clients untuk rotate saat flood
         self._extra_clients: List[TelegramClient] = []
         self._flooded_until: Dict[int, float] = {}  # client_index -> timestamp flood habis
+        # Blacklist: channel yang error berkali-kali, skip di cek berikutnya
+        # key = cache_key (invite_hash/username), value = error count
+        self._channel_errors: Dict[str, int] = {}
+        BLACKLIST_THRESHOLD = 3  # skip setelah 3x error berturut-turut
 
     async def _get_session_string(self) -> Optional[str]:
         doc = await self.db.assistant_sessions.find_one({"_id": "active"})
@@ -416,6 +420,10 @@ class BarterChecker:
             if entity:
                 return {"ok": True, "entity": entity}
 
+        # Blacklist: skip channel yang error berkali-kali
+        if cache_key and self._channel_errors.get(cache_key, 0) >= 3:
+            return {"ok": False, "error": "Blacklisted (error 3x+)"}
+
         # Pilih client yang tidak flood
         active_client = self._get_available_client() or client
 
@@ -472,10 +480,16 @@ class BarterChecker:
             else:
                 return {"ok": False, "error": "Tidak ada link valid"}
         except InviteHashExpiredError:
+            if cache_key:
+                self._channel_errors[cache_key] = self._channel_errors.get(cache_key, 0) + 1
             return {"ok": False, "error": "Link expired"}
         except InviteHashInvalidError:
+            if cache_key:
+                self._channel_errors[cache_key] = self._channel_errors.get(cache_key, 0) + 1
             return {"ok": False, "error": "Link invalid"}
         except ChannelPrivateError:
+            if cache_key:
+                self._channel_errors[cache_key] = self._channel_errors.get(cache_key, 0) + 1
             return {"ok": False, "error": "Channel private/banned"}
         except FloodWaitError as exc:
             return await self._handle_flood_join(active_client, slot, exc)
@@ -771,6 +785,13 @@ class BarterChecker:
                     logger.info("Content links saved from group %s: %d links", chat_id, len(links))
                 return
 
+            # Cek apakah ini command /cek untuk trigger manual recheck
+            if text.strip().lower() in ("/cek", "/check"):
+                monitored = await self.get_monitored_groups()
+                if chat_id in monitored or -chat_id in monitored:
+                    asyncio.create_task(self._handle_manual_check(chat_id))
+                return
+
             # Cek apakah ini group list barter
             if not is_barter_list_message(text):
                 return
@@ -948,6 +969,59 @@ class BarterChecker:
 
         except Exception as exc:
             logger.exception("Error processing barter check for group %s msg %s: %s", chat_id, msg_id, exc)
+
+    async def _handle_manual_check(self, chat_id: int):
+        """Handle /cek command: recheck list barter terakhir di group ini."""
+        try:
+            today = now_wib().strftime("%Y-%m-%d")
+            # Ambil list terakhir untuk group ini hari ini
+            barter_list = await self.db.barter_lists.find_one(
+                {"chat_id": int(chat_id), "date": today},
+                sort=[("updated_at", -1)],
+            )
+            if not barter_list:
+                if self.client:
+                    with suppress(Exception):
+                        await self.client.send_message(
+                            chat_id, "ℹ️ Belum ada list barter hari ini. Kirim list dulu.",
+                            parse_mode="html",
+                        )
+                return
+
+            sections = barter_list.get("sections")
+            if not sections:
+                return
+
+            bot_usernames = await self.get_bot_usernames()
+            if not bot_usernames:
+                return
+
+            # Kirim progress
+            live_msg = None
+            if self.client:
+                with suppress(Exception):
+                    live_msg = await self.client.send_message(
+                        chat_id, "🔄 <b>Manual recheck...</b>", parse_mode="html",
+                    )
+
+            results = await self.check_barter_list(sections, bot_usernames, only_passed_slots=False)
+            report = self.format_report(results, mode="realtime")
+
+            if self.client:
+                if live_msg and len(report) <= 4000:
+                    with suppress(Exception):
+                        await self.client.edit_message(chat_id, live_msg.id, report, parse_mode="html")
+                elif self.client:
+                    if live_msg:
+                        with suppress(Exception):
+                            await self.client.delete_messages(chat_id, [live_msg.id])
+                    parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
+                    for part in parts:
+                        await self.client.send_message(chat_id, part, parse_mode="html")
+                        await asyncio.sleep(0.5)
+
+        except Exception as exc:
+            logger.exception("Error handling manual check: %s", exc)
 
     async def start_listener(self):
         """Start userbot listener untuk auto-detect list barter di group."""
@@ -1150,3 +1224,74 @@ class BarterChecker:
                 {"$set": {"last_results": results, "last_recheck_at": datetime.now(timezone.utc)}},
             )
             await asyncio.sleep(2)
+
+    async def run_weekly_summary(self):
+        """Ringkasan mingguan: kirim summary slot terisi vs kosong selama 7 hari terakhir."""
+        from datetime import timedelta
+
+        now = now_wib()
+        # Hitung 7 hari terakhir
+        dates = [(now - timedelta(days=i)).strftime("%Y-%m-%d") for i in range(7)]
+
+        lists = await self.db.barter_lists.find({"date": {"$in": dates}}).to_list(length=500)
+        if not lists:
+            return
+
+        # Hitung statistik
+        total_found = 0
+        total_not_found = 0
+        total_error = 0
+        # Track channel yang paling sering not_found
+        not_found_channels: Dict[str, int] = {}
+
+        for barter_list in lists:
+            results = barter_list.get("last_results") or []
+            for section in results:
+                for slot in section.get("slots", []):
+                    st = slot.get("status", "")
+                    if st == "found":
+                        total_found += 1
+                    elif st == "not_found":
+                        total_not_found += 1
+                        target = slot.get("target", "?")
+                        not_found_channels[target] = not_found_channels.get(target, 0) + 1
+                    elif st == "error":
+                        total_error += 1
+
+        total = total_found + total_not_found + total_error
+        if total == 0:
+            return
+
+        # Top 5 channel yang paling sering tidak posting
+        sorted_channels = sorted(not_found_channels.items(), key=lambda x: x[1], reverse=True)[:5]
+
+        # Format pesan
+        msg = f"📊 <b>Ringkasan Mingguan Barter</b>\n"
+        msg += f"Periode: {dates[-1]} s/d {dates[0]}\n"
+        msg += "━━━━━━━━━━━━━━━━━━━━\n\n"
+        msg += f"📈 Total slot dicek: {total}\n"
+        msg += f"   ✅ Terisi: {total_found} ({(total_found * 100 // total) if total else 0}%)\n"
+        msg += f"   ❌ Kosong: {total_not_found} ({(total_not_found * 100 // total) if total else 0}%)\n"
+        if total_error:
+            msg += f"   ⚠️ Error: {total_error}\n"
+
+        if sorted_channels:
+            msg += "\n🚫 <b>Lawan barter paling sering tidak posting:</b>\n"
+            for i, (target, count) in enumerate(sorted_channels, 1):
+                msg += f"   {i}. {target} — {count}x kosong\n"
+
+        msg += "\n━━━━━━━━━━━━━━━━━━━━"
+
+        # Kirim ke semua group yang dimonitor
+        monitored = await self.get_monitored_groups()
+        client = await self.get_client()
+        if client and monitored:
+            shared = self._is_shared_client(client)
+            try:
+                for chat_id in monitored:
+                    with suppress(Exception):
+                        await client.send_message(int(chat_id), msg, parse_mode="html")
+                        await asyncio.sleep(1)
+            finally:
+                if not shared:
+                    await client.disconnect()
