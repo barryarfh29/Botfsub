@@ -1145,12 +1145,27 @@ class BarterChecker:
                     # Kirim rekap baru — reply ke pesan list asli
                     reply_to = int(original_msg_id) if original_msg_id else None
                     if len(report) <= 4000:
-                        await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
+                        try:
+                            await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
+                        except FloodWaitError as fw:
+                            if fw.seconds <= 180:
+                                await asyncio.sleep(fw.seconds + 1)
+                                await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
+                            else:
+                                raise
                     else:
                         parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
                         for i, part in enumerate(parts):
-                            await client.send_message(int(chat_id), part, parse_mode="html",
-                                                      reply_to=reply_to if i == 0 else None)
+                            try:
+                                await client.send_message(int(chat_id), part, parse_mode="html",
+                                                          reply_to=reply_to if i == 0 else None)
+                            except FloodWaitError as fw:
+                                if fw.seconds <= 180:
+                                    await asyncio.sleep(fw.seconds + 1)
+                                    await client.send_message(int(chat_id), part, parse_mode="html",
+                                                              reply_to=reply_to if i == 0 else None)
+                                else:
+                                    raise
                             await asyncio.sleep(0.5)
 
                     # Tag admin jika ada slot not_found — juga reply ke list asli
