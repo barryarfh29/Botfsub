@@ -426,8 +426,8 @@ class BarterChecker:
         return usernames
 
     async def join_channel(self, client: TelegramClient, slot: Dict[str, Any]) -> Dict[str, Any]:
-        """Join channel hanya kalau belum member. Kalau sudah pernah join, pakai cache.
-        Kalau flood, rotate ke akun lain atau tunggu otomatis."""
+        """Join channel dan return entity yang valid untuk iter_messages.
+        Kalau gagal, coba akun lain. Kalau flood, rotate atau tunggu."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
         cache_key = invite_hash or public_username
@@ -446,57 +446,27 @@ class BarterChecker:
         active_client = self._get_worker_client() or client
 
         try:
-            if public_username:
-                # Public channel: cek dulu apakah sudah bisa akses
+            entity = await self._do_join(active_client, slot)
+            if entity:
+                # Validasi entity: coba get_entity by ID untuk dapat object yang valid
                 try:
-                    entity = await active_client.get_entity(public_username)
+                    valid_entity = await active_client.get_entity(entity.id)
+                    self._joined_channels[cache_key] = valid_entity
+                    # Reset error count kalau berhasil
+                    if cache_key:
+                        self._channel_errors.pop(cache_key, None)
+                    return {"ok": True, "entity": valid_entity}
+                except Exception:
+                    # get_entity gagal, pakai entity asli
                     self._joined_channels[cache_key] = entity
+                    if cache_key:
+                        self._channel_errors.pop(cache_key, None)
                     return {"ok": True, "entity": entity}
-                except FloodWaitError as exc:
-                    return await self._handle_flood_join(active_client, slot, exc)
-                except Exception:
-                    try:
-                        await active_client(JoinChannelRequest(public_username))
-                        entity = await active_client.get_entity(public_username)
-                        self._joined_channels[cache_key] = entity
-                        return {"ok": True, "entity": entity}
-                    except UserAlreadyParticipantError:
-                        entity = await active_client.get_entity(public_username)
-                        self._joined_channels[cache_key] = entity
-                        return {"ok": True, "entity": entity}
-                    except FloodWaitError as exc:
-                        return await self._handle_flood_join(active_client, slot, exc)
-            elif invite_hash:
-                # Private channel: cek dulu pakai CheckChatInvite (tidak trigger flood)
-                from telethon.tl.functions.messages import CheckChatInviteRequest
-                try:
-                    invite_info = await active_client(CheckChatInviteRequest(invite_hash))
-                    # Kalau sudah join, invite_info.chat ada dan bisa langsung dipakai
-                    if hasattr(invite_info, "chat") and invite_info.chat:
-                        self._joined_channels[cache_key] = invite_info.chat
-                        return {"ok": True, "entity": invite_info.chat}
-                except FloodWaitError as exc:
-                    return await self._handle_flood_join(active_client, slot, exc)
-                except Exception:
-                    pass
-
-                # Belum join — coba import (ini yang bisa trigger flood)
-                try:
-                    result = await active_client(ImportChatInviteRequest(invite_hash))
-                    if hasattr(result, "chats") and result.chats:
-                        self._joined_channels[cache_key] = result.chats[0]
-                        return {"ok": True, "entity": result.chats[0]}
-                    return {"ok": True, "entity": None}
-                except UserAlreadyParticipantError:
-                    # Sudah join tapi CheckChatInvite gagal — resolve dari dialogs
-                    entity = await self._resolve_private_entity(active_client, invite_hash)
-                    if entity:
-                        self._joined_channels[cache_key] = entity
-                    return {"ok": True, "entity": entity}
-                except FloodWaitError as exc:
-                    return await self._handle_flood_join(active_client, slot, exc)
             else:
-                return {"ok": False, "error": "Tidak ada link valid"}
+                return {"ok": False, "error": "Gagal resolve channel"}
+
+        except FloodWaitError as exc:
+            return await self._handle_flood_join(active_client, slot, exc)
         except InviteHashExpiredError:
             if cache_key:
                 self._channel_errors[cache_key] = self._channel_errors.get(cache_key, 0) + 1
@@ -509,10 +479,64 @@ class BarterChecker:
             if cache_key:
                 self._channel_errors[cache_key] = self._channel_errors.get(cache_key, 0) + 1
             return {"ok": False, "error": "Channel private/banned"}
-        except FloodWaitError as exc:
-            return await self._handle_flood_join(active_client, slot, exc)
         except Exception as exc:
-            return {"ok": False, "error": str(exc)[:100]}
+            # Coba akun lain sebelum menyerah
+            alt_client = self._get_available_client()
+            if alt_client and alt_client is not active_client:
+                try:
+                    entity = await self._do_join(alt_client, slot)
+                    if entity:
+                        try:
+                            valid_entity = await alt_client.get_entity(entity.id)
+                            self._joined_channels[cache_key] = valid_entity
+                            return {"ok": True, "entity": valid_entity}
+                        except Exception:
+                            self._joined_channels[cache_key] = entity
+                            return {"ok": True, "entity": entity}
+                except Exception:
+                    pass
+            return {"ok": False, "error": str(exc)[:50]}
+
+    async def _do_join(self, client: TelegramClient, slot: Dict[str, Any]):
+        """Actual join logic — return entity atau raise exception."""
+        invite_hash = slot.get("invite_hash")
+        public_username = slot.get("public_username")
+
+        if public_username:
+            try:
+                return await client.get_entity(public_username)
+            except FloodWaitError:
+                raise
+            except Exception:
+                try:
+                    await client(JoinChannelRequest(public_username))
+                    return await client.get_entity(public_username)
+                except UserAlreadyParticipantError:
+                    return await client.get_entity(public_username)
+
+        elif invite_hash:
+            from telethon.tl.functions.messages import CheckChatInviteRequest
+
+            # Cek apakah sudah join
+            try:
+                invite_info = await client(CheckChatInviteRequest(invite_hash))
+                if hasattr(invite_info, "chat") and invite_info.chat:
+                    return invite_info.chat
+            except FloodWaitError:
+                raise
+            except Exception:
+                pass
+
+            # Belum join — coba import
+            try:
+                result = await client(ImportChatInviteRequest(invite_hash))
+                if hasattr(result, "chats") and result.chats:
+                    return result.chats[0]
+            except UserAlreadyParticipantError:
+                # Sudah join — resolve dari dialogs
+                return await self._resolve_private_entity(client, invite_hash)
+
+        return None
 
     async def _handle_flood_join(self, flooded_client: TelegramClient,
                                   slot: Dict[str, Any], exc: FloodWaitError) -> Dict[str, Any]:
