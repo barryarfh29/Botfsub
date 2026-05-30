@@ -662,6 +662,22 @@ class BarterChecker:
                 del self._joined_channels[cache_key]
             err_msg = str(exc)[:50]
             if "invalid channel" in err_msg.lower():
+                # Coba force join lalu scan ulang (1x retry)
+                if not slot.get("_retry_scan"):
+                    slot["_retry_scan"] = True
+                    try:
+                        if invite_hash:
+                            await client(ImportChatInviteRequest(invite_hash))
+                            await asyncio.sleep(2)
+                            return await self.scan_channel(client, slot, bot_usernames, content_links)
+                        elif public_username:
+                            await client(JoinChannelRequest(public_username))
+                            await asyncio.sleep(2)
+                            return await self.scan_channel(client, slot, bot_usernames, content_links)
+                    except (UserAlreadyParticipantError, FloodWaitError):
+                        pass
+                    except Exception:
+                        pass
                 err_msg = "Channel tidak valid"
             return {"ok": False, "found": False, "error": err_msg}
 
