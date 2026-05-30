@@ -136,7 +136,7 @@ db = mongo_client[MONGO_DB_NAME] if mongo_client is not None else None
 TELEGRAM_API_ID = int(os.getenv("TELEGRAM_API_ID", "0") or "0")
 TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rekap WIB
-BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "0") or "0")  # Menit rekap WIB
+BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "") or os.getenv("BARTER_CHECK_MINUTES", "") or "0")  # Menit rekap WIB
 BARTER_RECHECK_INTERVAL = int(os.getenv("BARTER_RECHECK_INTERVAL", "600") or "600")
 barter_checker: Optional[BarterChecker] = None
 if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
