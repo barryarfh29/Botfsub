@@ -1329,33 +1329,8 @@ class BarterChecker:
                         with suppress(Exception):
                             await client.delete_messages(int(chat_id), [int(report_msg_id)])
 
-                    # Kirim rekap baru — reply ke pesan list asli
-                    reply_to = int(original_msg_id) if original_msg_id else None
-                    if len(report) <= 4000:
-                        try:
-                            await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
-                        except FloodWaitError as fw:
-                            if fw.seconds <= 180:
-                                await asyncio.sleep(fw.seconds + 1)
-                                await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
-                            else:
-                                raise
-                    else:
-                        parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
-                        for i, part in enumerate(parts):
-                            try:
-                                await client.send_message(int(chat_id), part, parse_mode="html",
-                                                          reply_to=reply_to if i == 0 else None)
-                            except FloodWaitError as fw:
-                                if fw.seconds <= 180:
-                                    await asyncio.sleep(fw.seconds + 1)
-                                    await client.send_message(int(chat_id), part, parse_mode="html",
-                                                              reply_to=reply_to if i == 0 else None)
-                                else:
-                                    raise
-                            await asyncio.sleep(0.5)
-
                     # Tag admin jika ada slot not_found — kelompokkan per channel
+                    reply_to = int(original_msg_id) if original_msg_id else None
                     not_found_by_channel: Dict[str, List[str]] = {}
                     for section in results:
                         ch_name = section.get("channel_name", "Barter")
@@ -1385,7 +1360,12 @@ class BarterChecker:
                                 tag_msg += "\n"
                             tag_msg += "🔔 Tolong tanyakan ke lawan barter."
                             with suppress(Exception):
-                                await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
+                                try:
+                                    await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
+                                except FloodWaitError as fw:
+                                    if fw.seconds <= 180:
+                                        await asyncio.sleep(fw.seconds + 1)
+                                        await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
                 finally:
                     if not shared:
                         await client.disconnect()
