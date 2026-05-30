@@ -1391,14 +1391,14 @@ class BarterChecker:
                             total_nf = sum(len(v) for v in not_found_by_channel.values())
                             tag_msg = (
                                 f"⚠️ <a href=\"tg://user?id={sender_id}\">Admin</a>, "
-                                f"ada {total_nf} slot yang belum diposting lawan barter:\n\n"
+                                f"ada {total_nf} slot yang ga di post sama ch nya:\n\n"
                             )
                             for ch_label, slots in not_found_by_channel.items():
                                 tag_msg += f"📢 <b>{ch_label}</b>\n"
                                 for s in slots:
                                     tag_msg += f"• {s}\n"
                                 tag_msg += "\n"
-                            tag_msg += "🔔 Tolong tanyakan ke lawan barter."
+                            tag_msg += "🔔 Tolong tanyakan ke admin nya ya"
                             with suppress(Exception):
                                 try:
                                     await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
