@@ -1463,21 +1463,27 @@ class BarterChecker:
                             await client.send_message(int(chat_id), alert, parse_mode="html")
 
                     # --- Monitoring view rendah ---
-                    low_view_slots = self._detect_low_views(results, low_view_threshold)
-                    if low_view_slots:
-                        # Hanya kirim 1x per hari per slot (cek flag)
-                        notified_key = f"low_view_{today}_{chat_id}"
-                        already_notified = getattr(self, "_low_view_notified", set())
-                        new_alerts = [s for s in low_view_slots if f"{notified_key}_{s['slot']}" not in already_notified]
-                        if new_alerts:
-                            warning = "📉 <b>View rendah terdeteksi:</b>\n\n"
-                            for slot_info in new_alerts:
-                                warning += f"• <b>{slot_info['slot']}</b> — View: {slot_info['views']} (di bawah {low_view_threshold})\n"
-                                already_notified.add(f"{notified_key}_{slot_info['slot']}")
-                            self._low_view_notified = already_notified
-                            warning += "\n💡 Channel BT mungkin sepi."
-                            with suppress(Exception):
-                                await client.send_message(int(chat_id), warning, parse_mode="html")
+                    # Hanya cek di 1 jam sebelum jam akhir
+                    current_hour = now_wib().hour
+                    recap_hour = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")
+                    is_warning_hour = (current_hour >= recap_hour - 1)
+
+                    if is_warning_hour:
+                        low_view_slots = self._detect_low_views(results, low_view_threshold)
+                        if low_view_slots:
+                            # Hanya kirim 1x per hari per slot (cek flag)
+                            notified_key = f"low_view_{today}_{chat_id}"
+                            already_notified = getattr(self, "_low_view_notified", set())
+                            new_alerts = [s for s in low_view_slots if f"{notified_key}_{s['slot']}" not in already_notified]
+                            if new_alerts:
+                                warning = "📉 <b>View rendah terdeteksi:</b>\n\n"
+                                for slot_info in new_alerts:
+                                    warning += f"• <b>{slot_info['slot']}</b> — View: {slot_info['views']} (di bawah {low_view_threshold})\n"
+                                    already_notified.add(f"{notified_key}_{slot_info['slot']}")
+                                self._low_view_notified = already_notified
+                                warning += "\n💡 Channel BT mungkin sepi."
+                                with suppress(Exception):
+                                    await client.send_message(int(chat_id), warning, parse_mode="html")
 
                 except Exception:
                     pass
@@ -1511,14 +1517,30 @@ class BarterChecker:
         return deleted
 
     def _detect_low_views(self, results: List[Dict[str, Any]], threshold: int) -> List[Dict[str, Any]]:
-        """Return slot yang view-nya di bawah threshold."""
+        """Return slot yang view-nya di bawah threshold DAN sudah diposting 4+ jam lalu."""
         low = []
+        current_hour = now_wib().hour
         for section in results:
             for slot in section.get("slots", []):
                 if slot.get("status") == "found":
                     views = slot.get("views")
                     if views is not None and views < threshold:
-                        low.append({"slot": slot.get("slot", ""), "views": views})
+                        # Cek apakah sudah 4+ jam sejak posting
+                        post_time_str = slot.get("post_time", "")
+                        if post_time_str:
+                            try:
+                                # post_time format: "HH:MM WIB"
+                                post_hour = int(post_time_str.split(":")[0])
+                                hours_ago = current_hour - post_hour
+                                if hours_ago < 0:
+                                    hours_ago += 24
+                                if hours_ago >= 4:
+                                    low.append({"slot": slot.get("slot", ""), "views": views})
+                            except (ValueError, IndexError):
+                                # Kalau gagal parse, tetap masukkan
+                                low.append({"slot": slot.get("slot", ""), "views": views})
+                        else:
+                            low.append({"slot": slot.get("slot", ""), "views": views})
         return low
 
     async def run_weekly_summary(self):
