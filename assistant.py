@@ -638,7 +638,14 @@ class BarterChecker:
         except ChannelPrivateError:
             return {"ok": False, "found": False, "error": "Belum join / private"}
         except Exception as exc:
-            return {"ok": False, "found": False, "error": str(exc)[:100]}
+            # Hapus entity dari cache kalau error (mungkin entity corrupt)
+            cache_key = invite_hash or public_username
+            if cache_key and cache_key in self._joined_channels:
+                del self._joined_channels[cache_key]
+            err_msg = str(exc)[:50]
+            if "invalid channel" in err_msg.lower():
+                err_msg = "Channel tidak valid"
+            return {"ok": False, "found": False, "error": err_msg}
 
     async def check_barter_list(self, sections: List[Dict[str, Any]],
                                 bot_usernames: List[str],
