@@ -1158,16 +1158,19 @@ class BarterChecker:
                     for section in results:
                         for slot in section.get("slots", []):
                             if slot.get("status") == "not_found":
-                                not_found_slots.append(slot.get("slot", "?"))
+                                s = slot.get("slot", "?")
+                                if s not in not_found_slots:
+                                    not_found_slots.append(s)
 
                     if not_found_slots:
                         sender_id = barter_list.get("sender_id")
                         if sender_id:
-                            slot_list_str = ", ".join(not_found_slots)
+                            slot_list_str = "\n".join(f"• {s}" for s in not_found_slots)
                             tag_msg = (
                                 f"⚠️ <a href=\"tg://user?id={sender_id}\">Admin</a>, "
-                                f"ada {len(not_found_slots)} slot yang belum diposting lawan barter: "
-                                f"{slot_list_str}. 🔔 Tolong tanyakan ke lawan barter."
+                                f"ada {len(not_found_slots)} slot yang belum diposting lawan barter:\n\n"
+                                f"{slot_list_str}\n\n"
+                                f"🔔 Tolong tanyakan ke lawan barter."
                             )
                             await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
                 finally:
