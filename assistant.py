@@ -1412,11 +1412,7 @@ class BarterChecker:
             await asyncio.sleep(2)
 
     async def run_periodic_recheck(self):
-        """Recheck slot yang masih 'Konten tidak ada' dan edit pesan laporan.
-
-        Jalan setiap 10 menit sampai jam 23 WIB. Kalau ada slot yang berubah
-        dari 'tidak ada' ke 'ditemukan', pesan laporan di-edit otomatis.
-        """
+        """Recheck slot dan detect perubahan: konten dihapus, view rendah."""
         today = now_wib().strftime("%Y-%m-%d")
         lists = await self.db.barter_lists.find({
             "date": today,
@@ -1432,10 +1428,14 @@ class BarterChecker:
         if not bot_usernames and not content_links:
             return
 
+        # Threshold view rendah (ENV atau default 10)
+        low_view_threshold = int(os.getenv("BARTER_LOW_VIEW_THRESHOLD", "10") or "10")
+
         for barter_list in lists:
             chat_id = barter_list.get("chat_id")
             sections = barter_list.get("sections")
             report_msg_id = barter_list.get("report_message_id")
+            prev_results = barter_list.get("last_results") or []
             if not chat_id or not sections or not report_msg_id:
                 continue
 
@@ -1451,6 +1451,34 @@ class BarterChecker:
                     if len(report) <= 4000:
                         with suppress(Exception):
                             await client.edit_message(int(chat_id), int(report_msg_id), report, parse_mode="html")
+
+                    # --- Deteksi konten dihapus ---
+                    deleted_slots = self._detect_deleted_content(prev_results, results)
+                    if deleted_slots:
+                        alert = "🚨 <b>Konten dihapus oleh BT!</b>\n\n"
+                        for slot_info in deleted_slots:
+                            alert += f"• <b>{slot_info['slot']}</b> — sebelumnya ada, sekarang hilang\n"
+                        alert += "\n⚠️ Kemungkinan BT hapus postingan."
+                        with suppress(Exception):
+                            await client.send_message(int(chat_id), alert, parse_mode="html")
+
+                    # --- Monitoring view rendah ---
+                    low_view_slots = self._detect_low_views(results, low_view_threshold)
+                    if low_view_slots:
+                        # Hanya kirim 1x per hari per slot (cek flag)
+                        notified_key = f"low_view_{today}_{chat_id}"
+                        already_notified = getattr(self, "_low_view_notified", set())
+                        new_alerts = [s for s in low_view_slots if f"{notified_key}_{s['slot']}" not in already_notified]
+                        if new_alerts:
+                            warning = "📉 <b>View rendah terdeteksi:</b>\n\n"
+                            for slot_info in new_alerts:
+                                warning += f"• <b>{slot_info['slot']}</b> — View: {slot_info['views']} (di bawah {low_view_threshold})\n"
+                                already_notified.add(f"{notified_key}_{slot_info['slot']}")
+                            self._low_view_notified = already_notified
+                            warning += "\n💡 Channel BT mungkin sepi."
+                            with suppress(Exception):
+                                await client.send_message(int(chat_id), warning, parse_mode="html")
+
                 except Exception:
                     pass
                 finally:
@@ -1463,6 +1491,35 @@ class BarterChecker:
                 {"$set": {"last_results": results, "last_recheck_at": datetime.now(timezone.utc)}},
             )
             await asyncio.sleep(2)
+
+    def _detect_deleted_content(self, prev_results: List[Dict[str, Any]],
+                                 new_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """Bandingkan hasil sebelumnya vs baru. Return slot yang berubah dari found ke not_found."""
+        deleted = []
+        # Build map slot -> status dari prev
+        prev_status: Dict[str, str] = {}
+        for section in prev_results:
+            for slot in section.get("slots", []):
+                prev_status[slot.get("slot", "")] = slot.get("status", "")
+
+        # Cek slot yang sebelumnya found tapi sekarang not_found
+        for section in new_results:
+            for slot in section.get("slots", []):
+                slot_name = slot.get("slot", "")
+                if prev_status.get(slot_name) == "found" and slot.get("status") == "not_found":
+                    deleted.append({"slot": slot_name, "target": slot.get("target", "")})
+        return deleted
+
+    def _detect_low_views(self, results: List[Dict[str, Any]], threshold: int) -> List[Dict[str, Any]]:
+        """Return slot yang view-nya di bawah threshold."""
+        low = []
+        for section in results:
+            for slot in section.get("slots", []):
+                if slot.get("status") == "found":
+                    views = slot.get("views")
+                    if views is not None and views < threshold:
+                        low.append({"slot": slot.get("slot", ""), "views": views})
+        return low
 
     async def run_weekly_summary(self):
         """Ringkasan mingguan: kirim summary slot terisi vs kosong selama 7 hari terakhir."""
