@@ -1126,6 +1126,7 @@ class BarterChecker:
             chat_id = barter_list.get("chat_id")
             sections = barter_list.get("sections")
             report_msg_id = barter_list.get("report_message_id")
+            original_msg_id = barter_list.get("message_id")  # pesan list asli dari admin
             if not chat_id or not sections:
                 continue
 
@@ -1141,16 +1142,18 @@ class BarterChecker:
                         with suppress(Exception):
                             await client.delete_messages(int(chat_id), [int(report_msg_id)])
 
-                    # Kirim rekap baru
+                    # Kirim rekap baru — reply ke pesan list asli
+                    reply_to = int(original_msg_id) if original_msg_id else None
                     if len(report) <= 4000:
-                        await client.send_message(int(chat_id), report, parse_mode="html")
+                        await client.send_message(int(chat_id), report, parse_mode="html", reply_to=reply_to)
                     else:
                         parts = [report[i:i + 4000] for i in range(0, len(report), 4000)]
-                        for part in parts:
-                            await client.send_message(int(chat_id), part, parse_mode="html")
+                        for i, part in enumerate(parts):
+                            await client.send_message(int(chat_id), part, parse_mode="html",
+                                                      reply_to=reply_to if i == 0 else None)
                             await asyncio.sleep(0.5)
 
-                    # Tag admin jika ada slot not_found
+                    # Tag admin jika ada slot not_found — juga reply ke list asli
                     not_found_slots: List[str] = []
                     for section in results:
                         for slot in section.get("slots", []):
@@ -1166,7 +1169,7 @@ class BarterChecker:
                                 f"ada {len(not_found_slots)} slot yang belum diposting lawan barter: "
                                 f"{slot_list_str}. 🔔 Tolong tanyakan ke lawan barter."
                             )
-                            await client.send_message(int(chat_id), tag_msg, parse_mode="html")
+                            await client.send_message(int(chat_id), tag_msg, parse_mode="html", reply_to=reply_to)
                 finally:
                     if not shared:
                         await client.disconnect()
