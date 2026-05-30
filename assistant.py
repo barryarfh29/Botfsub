@@ -941,33 +941,59 @@ class BarterChecker:
         logger.info("Assistant listener started.")
 
     async def _run_listener(self, session_string: str):
-        """Long-running listener userbot."""
-        try:
-            client = TelegramClient(StringSession(session_string), self.api_id, self.api_hash)
-            await client.connect()
-            if not await client.is_user_authorized():
-                logger.warning("Assistant session expired.")
-                self._running = False
-                return
+        """Long-running listener userbot dengan auto-reconnect."""
+        max_retries = 0  # unlimited retries
+        retry_delay = 5  # mulai dari 5 detik
+        max_retry_delay = 60  # max 60 detik antar retry
 
-            self.client = client
+        while True:
+            try:
+                client = TelegramClient(StringSession(session_string), self.api_id, self.api_hash)
+                await client.connect()
+                if not await client.is_user_authorized():
+                    logger.warning("Assistant session expired.")
+                    self._running = False
+                    return
 
-            @client.on(events.NewMessage)
-            async def handler(event):
-                await self._handle_group_message(event)
+                self.client = client
 
-            logger.info("Assistant userbot listening for barter lists...")
-            await client.run_until_disconnected()
-        except asyncio.CancelledError:
-            pass
-        except Exception as exc:
-            logger.exception("Assistant listener error: %s", exc)
-        finally:
-            self._running = False
+                @client.on(events.NewMessage)
+                async def handler(event):
+                    await self._handle_group_message(event)
+
+                logger.info("Assistant userbot listening for barter lists...")
+                retry_delay = 5  # reset delay setelah berhasil connect
+                await client.run_until_disconnected()
+
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.exception("Assistant listener error: %s", exc)
+
+            # Disconnect cleanup sebelum retry
             if self.client:
                 with suppress(Exception):
                     await self.client.disconnect()
                 self.client = None
+
+            # Auto-reconnect
+            logger.info("Assistant listener disconnected, reconnecting in %ds...", retry_delay)
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(retry_delay * 2, max_retry_delay)
+
+            # Refresh session string (mungkin sudah di-update)
+            new_session = await self._get_session_string()
+            if new_session:
+                session_string = new_session
+            else:
+                logger.warning("No session string found, stopping listener.")
+                break
+
+        self._running = False
+        if self.client:
+            with suppress(Exception):
+                await self.client.disconnect()
+            self.client = None
 
     async def stop_listener(self):
         """Stop userbot listener."""
