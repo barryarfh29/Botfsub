@@ -651,19 +651,40 @@ class BarterChecker:
             found_messages = []
             async for message in client.iter_messages(entity, limit=SCAN_MESSAGE_LIMIT):
                 text = message.text or message.message or ""
-                if not text:
+
+                # Extract URLs from inline buttons (reply_markup)
+                button_urls: List[str] = []
+                if message.reply_markup and hasattr(message.reply_markup, "rows"):
+                    for row in message.reply_markup.rows:
+                        for button in row.buttons:
+                            if hasattr(button, "url") and button.url:
+                                button_urls.append(button.url)
+
+                # Skip only if both text and button URLs are empty
+                if not text and not button_urls:
                     continue
+
+                matched = False
                 for pattern in search_patterns:
-                    if pattern.search(text):
-                        post_time = message.date
-                        if post_time and post_time.tzinfo is None:
-                            post_time = post_time.replace(tzinfo=timezone.utc)
-                        found_messages.append({
-                            "message_id": message.id,
-                            "date": post_time,
-                            "views": getattr(message, "views", None),
-                        })
+                    if text and pattern.search(text):
+                        matched = True
                         break
+                    for url in button_urls:
+                        if pattern.search(url):
+                            matched = True
+                            break
+                    if matched:
+                        break
+
+                if matched:
+                    post_time = message.date
+                    if post_time and post_time.tzinfo is None:
+                        post_time = post_time.replace(tzinfo=timezone.utc)
+                    found_messages.append({
+                        "message_id": message.id,
+                        "date": post_time,
+                        "views": getattr(message, "views", None),
+                    })
 
             if found_messages:
                 latest = found_messages[0]
@@ -677,6 +698,14 @@ class BarterChecker:
             return {"ok": True, "found": False}
 
         except ChannelPrivateError:
+            # Retry once after 2 seconds (join may not have propagated yet)
+            if not slot.get("_retry_private"):
+                slot["_retry_private"] = True
+                await asyncio.sleep(2)
+                try:
+                    return await self.scan_channel(client, slot, bot_usernames, content_links, entity=entity)
+                except Exception:
+                    pass
             return {"ok": False, "found": False, "error": "Belum join / private"}
         except Exception as exc:
             # Hapus entity dari cache kalau error (mungkin entity corrupt)
