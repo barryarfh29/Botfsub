@@ -48,13 +48,16 @@ def now_wib() -> datetime:
 
 def parse_invite_hash(url: str) -> Optional[str]:
     """Extract invite hash dari link private channel."""
+    # Normalize: replace fullwidth plus and URL-encoded plus
+    url_normalized = url.strip().replace("\uff0b", "+").replace("%2B", "+").replace("%2b", "+")
     patterns = [
         r"(?:https?://)?(?:www\.)?t\.me/\+([A-Za-z0-9_-]+)",
         r"(?:https?://)?(?:www\.)?t\.me/joinchat/([A-Za-z0-9_-]+)",
         r"(?:https?://)?(?:www\.)?telegram\.me/\+([A-Za-z0-9_-]+)",
+        r"(?:https?://)?(?:www\.)?telegram\.me/joinchat/([A-Za-z0-9_-]+)",
     ]
     for pattern in patterns:
-        m = re.search(pattern, url.strip())
+        m = re.search(pattern, url_normalized)
         if m:
             return m.group(1)
     return None
@@ -65,6 +68,12 @@ def parse_public_username(url: str) -> Optional[str]:
     url = url.strip()
     if url.startswith("@"):
         return url.lstrip("@").strip()
+    # Reject private invite links (contain + or joinchat)
+    if "/+" in url or "/joinchat/" in url:
+        return None
+    # Also reject fullwidth plus and URL-encoded plus
+    if "/\uff0b" in url or "/%2B" in url or "/%2b" in url:
+        return None
     patterns = [
         r"(?:https?://)?(?:www\.)?t\.me/([A-Za-z0-9_]{5,32})(?:\?|$|/|$)",
     ]
@@ -501,6 +510,13 @@ class BarterChecker:
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
 
+        # Safety: if public_username looks like an invite hash, correct it
+        if public_username and ('+' in public_username or len(public_username) > 32):
+            invite_hash = public_username
+            public_username = None
+            slot["invite_hash"] = invite_hash
+            slot["public_username"] = None
+
         if public_username:
             try:
                 return await client.get_entity(public_username)
@@ -618,6 +634,13 @@ class BarterChecker:
         """Scan pesan di channel, cari link bot atau exact link dari group konten."""
         invite_hash = slot.get("invite_hash")
         public_username = slot.get("public_username")
+
+        # Safety: if public_username looks like an invite hash, correct it
+        if public_username and ('+' in public_username or len(public_username) > 32):
+            invite_hash = public_username
+            public_username = None
+            slot["invite_hash"] = invite_hash
+            slot["public_username"] = None
         try:
             # Entity bisa sudah di-pass dari join_channel
             if not entity:
