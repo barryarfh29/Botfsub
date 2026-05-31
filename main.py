@@ -138,6 +138,7 @@ TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rekap WIB
 BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "") or os.getenv("BARTER_CHECK_MINUTES", "") or "0")  # Menit rekap WIB
 BARTER_RECHECK_INTERVAL = int(os.getenv("BARTER_RECHECK_INTERVAL", "600") or "600")
+BARTER_CUTOFF_HOUR = int(os.getenv("BARTER_CUTOFF_HOUR", "20") or "20")  # Jam cutoff: list setelah jam ini dianggap untuk besok
 barter_checker: Optional[BarterChecker] = None
 if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
     barter_checker = BarterChecker(TELEGRAM_API_ID, TELEGRAM_API_HASH, db)
@@ -3503,7 +3504,7 @@ async def on_startup():
         # Start userbot listener jika sudah login
         if await barter_checker.is_logged_in():
             await barter_checker.start_listener()
-        logger.info("Barter checker scheduler started (recap at %02d:00 WIB)", BARTER_CHECK_HOUR)
+        logger.info("Barter checker scheduler started (recap at %02d:%02d WIB, cutoff at %02d:00 WIB)", BARTER_CHECK_HOUR, BARTER_CHECK_MINUTE, BARTER_CUTOFF_HOUR)
 
 
 @app.on_event("shutdown")
@@ -4374,6 +4375,32 @@ async def _barter_scheduler():
             current_minute = now.minute
             today = now.strftime("%Y-%m-%d")
 
+            # Auto reset at midnight (00:00 WIB)
+            if current_hour == 0 and current_minute < 10:
+                # Check if we already did midnight reset today
+                midnight_flag = await db.barter_recap_flags.find_one({"_id": f"midnight_{today}"}) if db is not None else None
+                if not midnight_flag:
+                    # Delete yesterday's data
+                    from datetime import timedelta
+                    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+                    if db is not None:
+                        await db.barter_lists.delete_many({"date": yesterday})
+                        # Clear old recap flags (keep today's)
+                        await db.barter_recap_flags.delete_many({"_id": {"$nin": [today, f"midnight_{today}"]}})
+                    # Clear cache
+                    if barter_checker:
+                        barter_checker._joined_channels.clear()
+                        barter_checker._flooded_until.clear()
+                        barter_checker._channel_errors.clear()
+                    # Set flag
+                    if db is not None:
+                        await db.barter_recap_flags.update_one(
+                            {"_id": f"midnight_{today}"},
+                            {"$set": {"done": True, "at": datetime.now(timezone.utc)}},
+                            upsert=True,
+                        )
+                    logger.info("Midnight auto-reset: deleted yesterday (%s) data, cache cleared.", yesterday)
+
             # Kalau sudah lewat jam:menit rekap, cek apakah rekap hari ini sudah jalan
             if (current_hour > BARTER_CHECK_HOUR) or (current_hour == BARTER_CHECK_HOUR and current_minute >= BARTER_CHECK_MINUTE):
                 # Cek flag rekap hari ini
@@ -4405,6 +4432,12 @@ async def _barter_scheduler():
                                     {"$set": {"done": True, "at": datetime.now(timezone.utc)}},
                                     upsert=True,
                                 )
+                            # Clear cache after recap
+                            if barter_checker:
+                                barter_checker._joined_channels.clear()
+                                barter_checker._flooded_until.clear()
+                                barter_checker._channel_errors.clear()
+                                logger.info("Cache cleared after recap.")
                             logger.info("Barter scheduler: daily recap done, monitoring stopped.")
                     else:
                         logger.info("Barter scheduler: no lists today, skipping recap.")

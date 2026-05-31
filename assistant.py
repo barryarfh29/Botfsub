@@ -942,20 +942,59 @@ class BarterChecker:
     async def _process_batch(self, chat_id: int, items: List[Dict[str, Any]]):
         """Proses batch: cek list satu per satu dengan live-edit, kirim detail berurutan."""
         try:
+            # Determine target date based on cutoff hour
+            now = now_wib()
+            current_hour = now.hour
+            today_str = now.strftime("%Y-%m-%d")
+
+            # Check if recap already done today
+            recap_done = False
+            recap_flag = await self.db.barter_recap_flags.find_one({"_id": today_str})
+            if recap_flag:
+                recap_done = True
+
+            # If after cutoff hour OR recap already done, save as tomorrow
+            from datetime import timedelta
+            cutoff_hour = int(os.getenv("BARTER_CUTOFF_HOUR", "20") or "20")
+            if current_hour >= cutoff_hour or recap_done:
+                target_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+                is_pending_for_tomorrow = True
+            else:
+                target_date = today_str
+                is_pending_for_tomorrow = False
+
             # Simpan semua list ke MongoDB
             for item in items:
                 await self.db.barter_lists.update_one(
-                    {"chat_id": int(chat_id), "date": now_wib().strftime("%Y-%m-%d"), "message_id": item["msg_id"]},
+                    {"chat_id": int(chat_id), "date": target_date, "message_id": item["msg_id"]},
                     {"$set": {
                         "chat_id": int(chat_id), "text": item["text"][:4000],
                         "sections": item["sections"],
                         "sender_id": item["sender_id"],
                         "message_id": item["msg_id"],
-                        "date": now_wib().strftime("%Y-%m-%d"),
+                        "date": target_date,
                         "updated_at": datetime.now(timezone.utc),
                     }, "$setOnInsert": {"created_at": datetime.now(timezone.utc)}},
                     upsert=True,
                 )
+
+            # If pending for tomorrow, notify and skip processing
+            if is_pending_for_tomorrow:
+                client = await self.get_client()
+                if client:
+                    shared = self._is_shared_client(client)
+                    try:
+                        await client.send_message(
+                            int(chat_id),
+                            f"\U0001f4cb List diterima! Akan diproses besok ({target_date}) saat slot dimulai.",
+                            parse_mode="html",
+                        )
+                    except Exception:
+                        pass
+                    finally:
+                        if not shared:
+                            await client.disconnect()
+                return  # Don't process now, wait for tomorrow
 
             # Proses setiap list satu per satu dengan live-edit
             for item in items:
