@@ -694,6 +694,7 @@ class BarterChecker:
                     "views": latest.get("views"),
                     "post_time_str": pt_wib.strftime("%H:%M WIB") if pt_wib else "?",
                     "message_count": len(found_messages),
+                    "message_id": latest.get("message_id"),
                 }
             return {"ok": True, "found": False}
 
@@ -782,12 +783,17 @@ class BarterChecker:
                             "views": scan.get("views"),
                             "post_time": scan.get("post_time_str"),
                             "message": f"✅ | View: {scan.get('views') or '?'} | {scan.get('post_time_str', '?')}",
+                            "found_message_id": scan.get("message_id"),
+                            "invite_hash": slot.get("invite_hash"),
+                            "public_username": slot.get("public_username"),
                         })
                     elif scan.get("ok"):
                         section_result["slots"].append({
                             "slot": slot["slot"], "target": slot["target"],
                             "status": "not_found",
                             "message": "❌ Konten tidak ada",
+                            "invite_hash": slot.get("invite_hash"),
+                            "public_username": slot.get("public_username"),
                         })
                     else:
                         section_result["slots"].append({
@@ -1373,7 +1379,7 @@ class BarterChecker:
                             await client.edit_message(int(chat_id), int(report_msg_id), report, parse_mode="html")
 
                     # --- Deteksi konten dihapus ---
-                    deleted_slots = self._detect_deleted_content(prev_results, results)
+                    deleted_slots = await self._detect_deleted_content(prev_results, results, bot_usernames, content_links)
                     if deleted_slots:
                         alert = "🚨 <b>Konten dihapus oleh BT!</b>\n\n"
                         for slot_info in deleted_slots:
@@ -1418,23 +1424,110 @@ class BarterChecker:
             )
             await asyncio.sleep(2)
 
-    def _detect_deleted_content(self, prev_results: List[Dict[str, Any]],
-                                 new_results: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-        """Bandingkan hasil sebelumnya vs baru. Return slot yang berubah dari found ke not_found."""
+    async def _detect_deleted_content(self, prev_results: List[Dict[str, Any]],
+                                 new_results: List[Dict[str, Any]],
+                                 bot_usernames: List[str],
+                                 content_links: List[str]) -> List[Dict[str, Any]]:
+        """Bandingkan hasil sebelumnya vs baru. Return slot yang konten benar-benar hilang.
+
+        Hanya flag sebagai 'deleted' jika:
+        - Slot sebelumnya found, sekarang not_found
+        - DAN message_id lama sudah tidak ada atau link bot sudah hilang dari message tersebut
+        """
         deleted = []
-        # Build map slot -> status dari prev
-        prev_status: Dict[str, str] = {}
+        # Build map slot -> (status, message_id, target) dari prev
+        prev_map: Dict[str, Dict[str, Any]] = {}
         for section in prev_results:
             for slot in section.get("slots", []):
-                prev_status[slot.get("slot", "")] = slot.get("status", "")
+                slot_name = slot.get("slot", "")
+                prev_map[slot_name] = {
+                    "status": slot.get("status", ""),
+                    "message_id": slot.get("found_message_id"),
+                    "target": slot.get("target", ""),
+                }
+
+        # Build search patterns for verification
+        search_patterns = []
+        if content_links:
+            for link in content_links:
+                search_patterns.append(re.compile(re.escape(link.strip()), re.IGNORECASE))
+        for username in bot_usernames:
+            search_patterns.append(re.compile(
+                rf"(?:https?://)?t\.me/{re.escape(username)}(?:\?start=\S+)?",
+                re.IGNORECASE,
+            ))
+            search_patterns.append(re.compile(
+                rf"@{re.escape(username)}\b", re.IGNORECASE,
+            ))
 
         # Cek slot yang sebelumnya found tapi sekarang not_found
         for section in new_results:
             for slot in section.get("slots", []):
                 slot_name = slot.get("slot", "")
-                if prev_status.get(slot_name) == "found" and slot.get("status") == "not_found":
-                    deleted.append({"slot": slot_name, "target": slot.get("target", "")})
+                prev = prev_map.get(slot_name, {})
+                if prev.get("status") == "found" and slot.get("status") == "not_found":
+                    prev_msg_id = prev.get("message_id")
+
+                    # If we have a message_id from before, verify it directly
+                    if prev_msg_id:
+                        still_has_link = await self._verify_message_has_link(
+                            slot, prev_msg_id, search_patterns
+                        )
+                        if still_has_link:
+                            # Link masih ada, jangan alert (kemungkinan edit foto saja)
+                            continue
+
+                    # Link benar-benar hilang atau message dihapus
+                    deleted.append({"slot": slot_name, "target": prev.get("target", "")})
         return deleted
+
+    async def _verify_message_has_link(self, slot: Dict[str, Any], message_id: int,
+                                        search_patterns: List) -> bool:
+        """Cek apakah message tertentu masih punya link bot.
+        Return True jika link masih ada (jangan alert)."""
+        try:
+            worker = self._get_worker_client()
+            if not worker:
+                return False
+
+            # Get entity from cache
+            invite_hash = slot.get("invite_hash")
+            public_username = slot.get("public_username")
+            cache_key = invite_hash or public_username
+            entity = self._joined_channels.get(cache_key) if cache_key else None
+
+            if not entity:
+                return False  # Can't verify, assume deleted
+
+            # Fetch the specific message by ID
+            try:
+                messages = await worker.get_messages(entity, ids=message_id)
+                message = messages if not isinstance(messages, list) else (messages[0] if messages else None)
+            except Exception:
+                return False
+
+            if not message:
+                return False  # Message truly deleted
+
+            # Check text/caption for link
+            text = message.text or message.message or ""
+            if text:
+                for pattern in search_patterns:
+                    if pattern.search(text):
+                        return True  # Link still in text/caption
+
+            # Check inline buttons for link
+            if message.reply_markup and hasattr(message.reply_markup, "rows"):
+                for row in message.reply_markup.rows:
+                    for button in row.buttons:
+                        if hasattr(button, "url") and button.url:
+                            for pattern in search_patterns:
+                                if pattern.search(button.url):
+                                    return True  # Link still in button
+
+            return False  # Link is gone from message
+        except Exception:
+            return False  # Error verifying, assume deleted to be safe
 
     def _detect_low_views(self, results: List[Dict[str, Any]], threshold: int) -> List[Dict[str, Any]]:
         """Return slot yang view-nya di bawah threshold DAN sudah diposting 4+ jam lalu."""
