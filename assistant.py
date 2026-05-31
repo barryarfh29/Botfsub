@@ -629,6 +629,10 @@ class BarterChecker:
             if not entity:
                 return {"ok": False, "found": False, "error": "Gagal resolve channel"}
 
+            # Validate entity has required attributes for iter_messages
+            if not hasattr(entity, 'id'):
+                return {"ok": False, "found": False, "error": "Entity tidak valid"}
+
             # Build patterns: exact content links + bot username patterns
             search_patterns = []
 
@@ -714,20 +718,38 @@ class BarterChecker:
             if cache_key and cache_key in self._joined_channels:
                 del self._joined_channels[cache_key]
             err_msg = str(exc)[:50]
-            if "invalid channel" in err_msg.lower():
-                # Coba force join lalu scan ulang (1x retry)
+            if "invalid channel" in err_msg.lower() or "channel_invalid" in err_msg.lower() or "peer" in err_msg.lower():
+                # Entity corrupt — re-resolve fresh and retry (max 1x)
                 if not slot.get("_retry_scan"):
                     slot["_retry_scan"] = True
                     try:
-                        if invite_hash:
-                            await client(ImportChatInviteRequest(invite_hash))
-                            await asyncio.sleep(2)
-                            return await self.scan_channel(client, slot, bot_usernames, content_links)
-                        elif public_username:
-                            await client(JoinChannelRequest(public_username))
-                            await asyncio.sleep(2)
-                            return await self.scan_channel(client, slot, bot_usernames, content_links)
-                    except (UserAlreadyParticipantError, FloodWaitError):
+                        fresh_entity = None
+                        if public_username:
+                            # Force join then resolve fresh
+                            with suppress(UserAlreadyParticipantError):
+                                await client(JoinChannelRequest(public_username))
+                            await asyncio.sleep(3)
+                            fresh_entity = await client.get_entity(public_username)
+                        elif invite_hash:
+                            # Force join then resolve fresh
+                            try:
+                                result = await client(ImportChatInviteRequest(invite_hash))
+                                if hasattr(result, "chats") and result.chats:
+                                    fresh_entity = result.chats[0]
+                            except UserAlreadyParticipantError:
+                                pass
+
+                            if not fresh_entity:
+                                await asyncio.sleep(3)
+                                fresh_entity = await self._resolve_private_entity(client, invite_hash)
+
+                        if fresh_entity:
+                            # Update cache with fresh entity
+                            if cache_key:
+                                self._joined_channels[cache_key] = fresh_entity
+                            # Retry scan with fresh entity
+                            return await self.scan_channel(client, slot, bot_usernames, content_links, entity=fresh_entity)
+                    except (FloodWaitError, ChannelPrivateError):
                         pass
                     except Exception:
                         pass
@@ -772,9 +794,18 @@ class BarterChecker:
                         await asyncio.sleep(JOIN_DELAY_SECONDS)
                         continue
 
-                    await asyncio.sleep(1)
+                    await asyncio.sleep(3)
                     scan = await self.scan_channel(worker, slot, bot_usernames, content_links,
                                                    entity=join_result.get("entity"))
+
+                    # If channel invalid, clear cache and retry with fresh resolve
+                    if not scan.get("ok") and "tidak valid" in (scan.get("error") or ""):
+                        cache_key = slot.get("invite_hash") or slot.get("public_username")
+                        if cache_key and cache_key in self._joined_channels:
+                            del self._joined_channels[cache_key]
+                        await asyncio.sleep(3)
+                        # Let scan_channel re-resolve entity itself
+                        scan = await self.scan_channel(worker, slot, bot_usernames, content_links, entity=None)
 
                     if scan.get("found"):
                         section_result["slots"].append({
@@ -1054,9 +1085,18 @@ class BarterChecker:
                             "message": f"⚠️ {join_result.get('error', 'Gagal join')}",
                         })
                     else:
-                        await asyncio.sleep(1)
+                        await asyncio.sleep(3)
                         scan = await self.scan_channel(worker, slot, bot_usernames, content_links,
                                                        entity=join_result.get("entity"))
+
+                        # If channel invalid, clear cache and retry with fresh resolve
+                        if not scan.get("ok") and "tidak valid" in (scan.get("error") or ""):
+                            cache_key = slot.get("invite_hash") or slot.get("public_username")
+                            if cache_key and cache_key in self._joined_channels:
+                                del self._joined_channels[cache_key]
+                            await asyncio.sleep(3)
+                            scan = await self.scan_channel(worker, slot, bot_usernames, content_links, entity=None)
+
                         if scan.get("found"):
                             section_result["slots"].append({
                                 "slot": slot["slot"], "target": slot["target"],
