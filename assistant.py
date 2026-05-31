@@ -1531,14 +1531,17 @@ class BarterChecker:
                 if prev.get("status") == "found" and slot.get("status") == "not_found":
                     prev_msg_id = prev.get("message_id")
 
-                    # If we have a message_id from before, verify it directly
-                    if prev_msg_id:
-                        still_has_link = await self._verify_message_has_link(
-                            slot, prev_msg_id, search_patterns
-                        )
-                        if still_has_link:
-                            # Link masih ada, jangan alert (kemungkinan edit foto saja)
-                            continue
+                    # If we don't have message_id, skip alert (can't verify, wait for next cycle)
+                    if not prev_msg_id:
+                        continue
+
+                    # Verify the specific message directly
+                    still_has_link = await self._verify_message_has_link(
+                        slot, prev_msg_id, search_patterns
+                    )
+                    if still_has_link:
+                        # Link masih ada, jangan alert (kemungkinan edit foto saja)
+                        continue
 
                     # Link benar-benar hilang atau message dihapus
                     deleted.append({"slot": slot_name, "target": prev.get("target", "")})
