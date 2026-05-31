@@ -1013,10 +1013,10 @@ class BarterChecker:
             if recap_flag:
                 recap_done = True
 
-            # If after cutoff hour OR recap already done, save as tomorrow
+            # If after cutoff hour AND recap already done, save as tomorrow
             from datetime import timedelta
             cutoff_hour = int(os.getenv("BARTER_CUTOFF_HOUR", "20") or "20")
-            if current_hour >= cutoff_hour or recap_done:
+            if current_hour >= cutoff_hour and recap_done:
                 target_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
                 is_pending_for_tomorrow = True
             else:
