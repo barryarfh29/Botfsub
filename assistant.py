@@ -1424,6 +1424,7 @@ class BarterChecker:
             chat_id = barter_list.get("chat_id")
             sections = barter_list.get("sections")
             report_msg_id = barter_list.get("report_message_id")
+            original_msg_id = barter_list.get("message_id")
             prev_results = barter_list.get("last_results") or []
             if not chat_id or not sections or not report_msg_id:
                 continue
@@ -1449,7 +1450,7 @@ class BarterChecker:
                             alert += f"• <b>{slot_info['slot']}</b> — sebelumnya ada, sekarang hilang\n"
                         alert += "\n⚠️ Kemungkinan BT hapus postingan."
                         with suppress(Exception):
-                            await client.send_message(int(chat_id), alert, parse_mode="html")
+                            await client.send_message(int(chat_id), alert, parse_mode="html", reply_to=int(original_msg_id) if original_msg_id else None)
 
                     # --- Monitoring view rendah ---
                     # Hanya cek di 1 jam sebelum jam akhir
@@ -1472,7 +1473,7 @@ class BarterChecker:
                                 self._low_view_notified = already_notified
                                 warning += "\n💡 Channel BT mungkin sepi."
                                 with suppress(Exception):
-                                    await client.send_message(int(chat_id), warning, parse_mode="html")
+                                    await client.send_message(int(chat_id), warning, parse_mode="html", reply_to=int(original_msg_id) if original_msg_id else None)
 
                 except Exception:
                     pass
