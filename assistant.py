@@ -532,11 +532,16 @@ class BarterChecker:
         elif invite_hash:
             from telethon.tl.functions.messages import CheckChatInviteRequest
 
-            # Cek apakah sudah join
+            # Cek apakah sudah join — ChatInviteAlready punya .chat
             try:
                 invite_info = await client(CheckChatInviteRequest(invite_hash))
                 if hasattr(invite_info, "chat") and invite_info.chat:
-                    return invite_info.chat
+                    chat = invite_info.chat
+                    # Get full entity with access_hash for iter_messages to work
+                    try:
+                        return await client.get_entity(chat.id)
+                    except Exception:
+                        return chat
             except FloodWaitError:
                 raise
             except Exception:
@@ -546,9 +551,25 @@ class BarterChecker:
             try:
                 result = await client(ImportChatInviteRequest(invite_hash))
                 if hasattr(result, "chats") and result.chats:
-                    return result.chats[0]
+                    chat = result.chats[0]
+                    try:
+                        return await client.get_entity(chat.id)
+                    except Exception:
+                        return chat
             except UserAlreadyParticipantError:
-                # Sudah join — resolve dari dialogs
+                # Sudah join — retry CheckChatInviteRequest after short delay
+                await asyncio.sleep(2)
+                try:
+                    invite_info = await client(CheckChatInviteRequest(invite_hash))
+                    if hasattr(invite_info, "chat") and invite_info.chat:
+                        chat = invite_info.chat
+                        try:
+                            return await client.get_entity(chat.id)
+                        except Exception:
+                            return chat
+                except Exception:
+                    pass
+                # Last resort: resolve from dialogs
                 return await self._resolve_private_entity(client, invite_hash)
 
         return None
@@ -602,20 +623,21 @@ class BarterChecker:
         """Resolve entity private channel dari dialogs setelah sudah join."""
         # Tunggu sebentar agar Telegram sync dialogs
         await asyncio.sleep(1)
-        # Cari dari dialogs — match berdasarkan invite hash di full_channel info
-        # Pendekatan: ambil semua channel/supergroup dari dialogs, coba iter_messages masing-masing
-        # Tapi ini terlalu lambat. Pendekatan lebih baik: gunakan get_messages dari peer
-        # Solusi paling reliable: coba resolve dari link langsung
+        # Coba resolve dari CheckChatInviteRequest + get_entity untuk full access_hash
         try:
             from telethon.tl.functions.messages import CheckChatInviteRequest
             invite_info = await client(CheckChatInviteRequest(invite_hash))
             if hasattr(invite_info, "chat") and invite_info.chat:
-                return invite_info.chat
+                chat = invite_info.chat
+                try:
+                    return await client.get_entity(chat.id)
+                except Exception:
+                    return chat
         except Exception:
             pass
 
         # Fallback: scan recent dialogs dan cari channel yang baru di-join
-        async for dialog in client.iter_dialogs(limit=30):
+        async for dialog in client.iter_dialogs(limit=100):
             ent = dialog.entity
             if hasattr(ent, "broadcast") or hasattr(ent, "megagroup"):
                 # Test apakah bisa baca pesan
