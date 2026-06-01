@@ -1445,12 +1445,19 @@ class BarterChecker:
                     # --- Deteksi konten dihapus ---
                     deleted_slots = await self._detect_deleted_content(prev_results, results, bot_usernames, content_links)
                     if deleted_slots:
-                        alert = "🚨 <b>Konten dihapus oleh BT!</b>\n\n"
-                        for slot_info in deleted_slots:
-                            alert += f"• <b>{slot_info['slot']}</b> — sebelumnya ada, sekarang hilang\n"
-                        alert += "\n⚠️ Kemungkinan BT hapus postingan."
-                        with suppress(Exception):
-                            await client.send_message(int(chat_id), alert, parse_mode="html", reply_to=int(original_msg_id) if original_msg_id else None)
+                        # Only alert once per slot per day
+                        deleted_notified_key = f"deleted_{today}_{chat_id}"
+                        deleted_already_notified = getattr(self, "_deleted_notified", set())
+                        new_deleted = [s for s in deleted_slots if f"{deleted_notified_key}_{s['slot']}" not in deleted_already_notified]
+                        if new_deleted:
+                            alert = "🚨 <b>Konten dihapus oleh BT!</b>\n\n"
+                            for slot_info in new_deleted:
+                                alert += f"• <b>{slot_info['slot']}</b> — sebelumnya ada, sekarang hilang\n"
+                                deleted_already_notified.add(f"{deleted_notified_key}_{slot_info['slot']}")
+                            self._deleted_notified = deleted_already_notified
+                            alert += "\n⚠️ Kemungkinan BT hapus postingan."
+                            with suppress(Exception):
+                                await client.send_message(int(chat_id), alert, parse_mode="html", reply_to=int(original_msg_id) if original_msg_id else None)
 
                     # --- Monitoring view rendah ---
                     # Hanya cek di 1 jam sebelum jam akhir
