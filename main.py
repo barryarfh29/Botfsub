@@ -2820,6 +2820,9 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
                 logger.debug("Content plan queued: plan=%s source=%s message_id=%s", plan_id, message.chat.id, message.message_id)
         except DuplicateKeyError:
             continue
+
+
+async def queue_auto_content_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
     """Simpan post dari Channel Sumber Konten ke antrian auto content.
 
     Dipanggil dari channel_post handler saat bot mendeteksi post di source channel.
