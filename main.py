@@ -1694,15 +1694,25 @@ async def resolve_channel(channel_input: str, bot: Bot, usage: str = "required")
         raise HTTPException(status_code=400, detail="Bot belum menjadi member/admin di channel tersebut.")
 
     if usage == "storage":
-        # Untuk Channel Database, bot harus bisa menyalin/kirim pesan ke channel.
+        # Untuk Channel Database, bot harus bisa menyalin/kirim pesan.
+        # Group: cukup admin biasa. Channel: admin + can_post_messages.
         can_post = bool(getattr(member, "can_post_messages", False))
         is_creator = member.status == ChatMemberStatus.CREATOR
         is_admin = member.status == ChatMemberStatus.ADMINISTRATOR
-        if not (is_creator or (is_admin and can_post)):
-            raise HTTPException(
-                status_code=400,
-                detail="Untuk Channel Database, jadikan bot sebagai admin channel dan beri izin Post Messages.",
-            )
+        chat_type = str(getattr(chat.type, "value", str(chat.type))).lower()
+        is_group = "group" in chat_type
+        if is_group:
+            if not (is_creator or is_admin):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Untuk Channel Database (group), jadikan bot sebagai admin group.",
+                )
+        else:
+            if not (is_creator or (is_admin and can_post)):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Untuk Channel Database, jadikan bot sebagai admin channel dan beri izin Post Messages.",
+                )
 
     data = {
         "input": channel_input.strip(),
@@ -1777,9 +1787,19 @@ async def resolve_storage_channel_pending(channel_input: str, bot: Bot) -> Dict[
     can_post = bool(getattr(member, "can_post_messages", False))
     is_creator = member.status == ChatMemberStatus.CREATOR
     is_admin = member.status == ChatMemberStatus.ADMINISTRATOR
-    if not (is_creator or (is_admin and can_post)):
-        data["detail"] = "Channel Database disimpan. Menunggu bot dijadikan admin dengan izin Post Messages."
-        return data
+    chat_type = str(getattr(chat.type, "value", str(chat.type))).lower()
+    is_group = "group" in chat_type
+
+    # Group: bot cukup jadi admin biasa (can_post_messages tidak berlaku di group)
+    # Channel: bot harus admin + can_post_messages
+    if is_group:
+        if not (is_creator or is_admin):
+            data["detail"] = "Channel Database disimpan. Menunggu bot dijadikan admin di group tersebut."
+            return data
+    else:
+        if not (is_creator or (is_admin and can_post)):
+            data["detail"] = "Channel Database disimpan. Menunggu bot dijadikan admin dengan izin Post Messages."
+            return data
 
     data.update({
         "ok": True,
@@ -1825,8 +1845,15 @@ async def ensure_storage_ready_for_generate(bot: Bot, bot_doc: Dict[str, Any], u
     is_creator = member.status == ChatMemberStatus.CREATOR
     is_admin = member.status == ChatMemberStatus.ADMINISTRATOR
     can_post = bool(getattr(member, "can_post_messages", False))
-    if not (is_creator or (is_admin and can_post)):
-        return render_custom_text(bot_doc, "storage_permission_message", user=user)
+    storage = bot_doc.get("storage_channel") or {}
+    chat_type = str(storage.get("chat_type") or "").lower()
+    is_group = "group" in chat_type
+    if is_group:
+        if not (is_creator or is_admin):
+            return render_custom_text(bot_doc, "storage_permission_message", user=user)
+    else:
+        if not (is_creator or (is_admin and can_post)):
+            return render_custom_text(bot_doc, "storage_permission_message", user=user)
 
     return None
 
