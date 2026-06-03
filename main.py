@@ -3605,6 +3605,20 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         if not bot_doc:
             await message.answer("Bot belum terdaftar di panel.")
             return
+
+        # Auto Content: deteksi post dari Group Sumber (selain channel)
+        # channel_post handler hanya handle Telegram Channel, handler ini handle Group
+        chat_type = str(getattr(getattr(message, "chat", None), "type", "") or "")
+        chat_type_val = str(getattr(chat_type, "value", chat_type)).lower()
+        if chat_type_val in ("group", "supergroup"):
+            auto_config = bot_doc.get("auto_content") or {}
+            if auto_config.get("enabled", False):
+                source_channel = auto_config.get("source_channel") or {}
+                source_chat_id = source_channel.get("chat_id")
+                if source_chat_id and str(message.chat.id) == str(source_chat_id):
+                    await queue_auto_content_post(message, bot_doc, bot_object_id)
+                    return  # Jangan proses sebagai owner upload
+
         track_bot_user_from_message(message, bot_doc, bot_object_id)
 
         owner_id = int(bot_doc["owner_id"])
