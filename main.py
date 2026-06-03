@@ -3979,6 +3979,132 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
 
         asyncio.create_task(_run())
 
+    @router.message(Command("buatkonten"))
+    async def on_buat_konten_command(message: Message):
+        """Trigger manual Content Plan via command.
+
+        Format:
+          /buatkonten                  → tampil daftar plan tersedia
+          /buatkonten [jumlah] [nama]  → buat N konten dari plan bernama X
+          /buatkonten 1 list           → buat 1 konten dari plan "list"
+          /buatkonten 5 vip            → buat 5 konten dari plan "vip"
+        """
+        bot_doc = await get_cached_bot_doc(bot_object_id)
+        if not bot_doc:
+            await message.answer("Bot belum terdaftar di panel.")
+            return
+        track_bot_user_from_message(message, bot_doc, bot_object_id)
+
+        user_id = message.from_user.id if message.from_user else None
+        if not is_allowed_role(bot_doc, user_id, "upload"):
+            await answer_not_allowed(message, bot_doc)
+            return
+
+        if db is None:
+            await message.answer("Database belum terhubung.")
+            return
+
+        args = (message.text or "").split(maxsplit=2)
+        # /buatkonten tanpa argumen → tampil daftar plan
+        if len(args) < 3:
+            plans = await db.content_plans.find({"enabled": True}).to_list(length=50)
+            if not plans:
+                await message.answer(
+                    "ℹ️ Belum ada Content Plan yang aktif.\n\n"
+                    "Buat plan di panel website terlebih dahulu.\n\n"
+                    "Format command:\n"
+                    "<code>/buatkonten [jumlah] [nama_plan]</code>\n"
+                    "Contoh: <code>/buatkonten 1 list</code>"
+                )
+                return
+
+            plan_list = "\n".join([
+                f"• <b>{p.get('name', '')}</b> — "
+                f"{await db.content_plan_queue.count_documents({'plan_id': str(p['_id']), 'processed': False})} antrian"
+                for p in plans
+            ])
+            await message.answer(
+                f"📋 <b>Content Plan Tersedia:</b>\n\n{plan_list}\n\n"
+                f"Format: <code>/buatkonten [jumlah] [nama_plan]</code>\n"
+                f"Contoh: <code>/buatkonten 1 list</code>"
+            )
+            return
+
+        # Parse jumlah dan nama plan
+        batch_str = args[1]
+        plan_name = args[2].strip()
+
+        try:
+            batch_limit = max(1, min(int(batch_str), 500))
+        except ValueError:
+            await message.answer(
+                "❌ Format salah.\n\n"
+                "Format: <code>/buatkonten [jumlah] [nama_plan]</code>\n"
+                "Contoh: <code>/buatkonten 1 list</code>"
+            )
+            return
+
+        # Cari plan berdasarkan nama (case-insensitive)
+        plan = await db.content_plans.find_one({
+            "name": {"$regex": f"^{re.escape(plan_name)}$", "$options": "i"},
+            "enabled": True,
+        })
+
+        if not plan:
+            # Coba cari partial match
+            plan = await db.content_plans.find_one({
+                "name": {"$regex": re.escape(plan_name), "$options": "i"},
+                "enabled": True,
+            })
+
+        if not plan:
+            plans_all = await db.content_plans.find({"enabled": True}, {"name": 1}).to_list(length=50)
+            plan_names = ", ".join([f"<code>{p.get('name', '')}</code>" for p in plans_all]) or "—"
+            await message.answer(
+                f"❌ Content Plan <b>'{plan_name}'</b> tidak ditemukan atau belum aktif.\n\n"
+                f"Plan tersedia: {plan_names}"
+            )
+            return
+
+        plan_id = str(plan["_id"])
+        queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+
+        if queue_count == 0:
+            await message.answer(
+                f"ℹ️ Plan <b>'{plan.get('name')}'</b> tidak ada konten di antrian.\n\n"
+                f"Upload media ke Channel Sumber plan ini dulu."
+            )
+            return
+
+        actual_batch = min(batch_limit, queue_count)
+        progress_msg = await message.answer(
+            f"⏳ Memproses <b>{actual_batch}</b> konten dari plan <b>'{plan.get('name')}'</b>...\n"
+            f"Chain: <b>{len(plan.get('bot_chain', []))} bot</b>\n"
+            f"Antrian: <b>{queue_count}</b> media"
+        )
+
+        async def _run_plan():
+            try:
+                result = await run_content_plan_job(
+                    plan,
+                    trigger="manual_command",
+                    batch_limit_override=actual_batch,
+                )
+                summary = (
+                    f"✅ <b>Selesai!</b> Plan: <b>{plan.get('name')}</b>\n\n"
+                    f"Berhasil: <b>{result.get('total_posted', 0)}</b>\n"
+                    f"Gagal: <b>{result.get('total_failed', 0)}</b>\n"
+                    f"Chain: <b>{len(plan.get('bot_chain', []))} bot</b>"
+                )
+                with suppress(TelegramAPIError):
+                    await message.answer(summary)
+            except Exception as exc:
+                logger.exception("Content plan command error: %s", exc)
+                with suppress(TelegramAPIError):
+                    await message.answer(f"❌ Gagal: {str(exc)[:200]}")
+
+        asyncio.create_task(_run_plan())
+
     @router.message(Command("bcast"))
     async def on_broadcast(message: Message):
         if not runtime_bool("bcast_command"):
