@@ -2789,9 +2789,10 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
         if not source_chat_id or str(message.chat.id) != str(source_chat_id):
             continue
 
-        # Cek apakah bot ini ada di chain plan tersebut
+        # Cek apakah bot ini adalah bot TERDALAM (index 0) di chain plan tersebut
+        # Hanya bot terdalam yang boleh queue media dari channel sumber
         bot_chain = plan.get("bot_chain") or []
-        if bot_object_id not in bot_chain:
+        if not bot_chain or bot_chain[0] != bot_object_id:
             continue
 
         plan_id = str(plan["_id"])
@@ -3179,7 +3180,7 @@ async def generate_chain_links(
             item_storage_status = "none"
 
             # Copy ke storage kalau ada
-            if storage_chat_id and source_chat_id and source_message_id:
+            if storage_chat_id and source_chat_id and source_message_id and bot_doc.get("token"):
                 try:
                     temp_bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
                     try:
@@ -3196,7 +3197,7 @@ async def generate_chain_links(
                     finally:
                         with suppress(Exception):
                             await temp_bot.session.close()
-                except TelegramAPIError as exc:
+                except (TelegramAPIError, Exception) as exc:
                     logger.warning("Chain: gagal copy ke storage bot terdalam: %s", exc)
         else:
             # Bot lainnya — isi konten dengan link dari bot sebelumnya
@@ -4021,11 +4022,14 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 )
                 return
 
-            plan_list = "\n".join([
-                f"• <b>{p.get('name', '')}</b> — "
-                f"{await db.content_plan_queue.count_documents({'plan_id': str(p['_id']), 'processed': False})} antrian"
-                for p in plans
-            ])
+            plan_lines = []
+            for p in plans:
+                q = await db.content_plan_queue.count_documents({"plan_id": str(p["_id"]), "processed": False})
+                chain_len = len(p.get("bot_chain") or [])
+                plan_lines.append(
+                    f"• <b>{p.get('name', '')}</b> — {q} antrian | {chain_len} bot chain"
+                )
+            plan_list = "\n".join(plan_lines)
             await message.answer(
                 f"📋 <b>Content Plan Tersedia:</b>\n\n{plan_list}\n\n"
                 f"Format: <code>/buatkonten [jumlah] [nama_plan]</code>\n"
@@ -4211,7 +4215,8 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                     source_ch = plan.get("source_channel") or {}
                     if str(message.chat.id) == str(source_ch.get("chat_id", "")):
                         bot_chain = plan.get("bot_chain") or []
-                        if bot_object_id in bot_chain:
+                        # Hanya bot terdalam (index 0) yang queue media
+                        if bot_chain and bot_chain[0] == bot_object_id:
                             await queue_content_plan_post(message, bot_doc, bot_object_id)
                             return  # Jangan proses sebagai owner upload
 
