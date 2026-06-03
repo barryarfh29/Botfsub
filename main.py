@@ -517,6 +517,23 @@ class AutoContentTriggerRequest(BaseModel):
     batch_limit: Optional[int] = None
 
 
+class ContentPlanRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    bot_chain: List[str] = Field(..., min_items=1)  # list bot_object_id, urutan: dalam→luar
+    source_channel: str = Field(..., min_length=1)
+    distribution_channel: str = Field(..., min_length=1)
+    batch_limit: Optional[int] = None
+    schedule_hour: Optional[int] = None
+    schedule_minute: Optional[int] = None
+    caption_template: Optional[str] = None
+    footer_text: Optional[str] = None
+    enabled: bool = True
+
+
+class ContentPlanTriggerRequest(BaseModel):
+    batch_limit: Optional[int] = None
+
+
 class AssistantSendCodeRequest(BaseModel):
     phone: str = Field(..., min_length=5)
 
@@ -1447,6 +1464,13 @@ async def ensure_indexes():
     await db.auto_content_queue.create_index("source_key", unique=True)
     await db.auto_content_queue.create_index([("bot_object_id", 1), ("processed", 1), ("created_at", 1)])
     await db.auto_content_jobs.create_index([("bot_object_id", 1), ("created_at", -1)])
+    # Content Plans (Bot Chain)
+    await db.content_plans.create_index("name")
+    await db.content_plans.create_index("enabled")
+    await db.content_plans.create_index("created_at")
+    await db.content_plan_queue.create_index("source_key", unique=True)
+    await db.content_plan_queue.create_index([("plan_id", 1), ("processed", 1), ("created_at", 1)])
+    await db.content_plan_jobs.create_index([("plan_id", 1), ("created_at", -1)])
     # Barter checker — wrapped to prevent index conflict crash
     for _idx in [
         lambda: db.barter_lists.create_index("created_at"),
@@ -2742,7 +2766,60 @@ async def import_storage_channel_post(message: Message, bot_doc: Dict[str, Any],
         logger.debug("Storage post registered for /get: storage=%s message_id=%s", message.chat.id, message.message_id)
 
 
-async def queue_auto_content_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
+async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
+    """Simpan post dari Channel/Group Sumber ke antrian content plan yang relevan.
+
+    Satu post bisa masuk ke beberapa content plan sekaligus kalau source channel-nya sama.
+    """
+    if db is None:
+        return
+
+    file_info = get_file_info(message)
+    if file_info["content_type"] == "unknown":
+        return
+
+    if is_storage_post_ignored(message.chat.id, message.message_id):
+        return
+
+    # Cari semua content plan yang source channel-nya match dengan chat ini
+    plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
+    for plan in plans:
+        source_channel = plan.get("source_channel") or {}
+        source_chat_id = source_channel.get("chat_id")
+        if not source_chat_id or str(message.chat.id) != str(source_chat_id):
+            continue
+
+        # Cek apakah bot ini ada di chain plan tersebut
+        bot_chain = plan.get("bot_chain") or []
+        if bot_object_id not in bot_chain:
+            continue
+
+        plan_id = str(plan["_id"])
+        source_key = f"cp:{plan_id}:{message.chat.id}:{message.message_id}"
+        doc = {
+            "source_key": source_key,
+            "plan_id": plan_id,
+            "plan_name": plan.get("name", ""),
+            "source_chat_id": int(message.chat.id),
+            "source_message_id": int(message.message_id),
+            "content_type": file_info["content_type"],
+            "file_id": file_info["file_id"],
+            "text": message.text if file_info["content_type"] == "text" else None,
+            "caption": message.caption,
+            "processed": False,
+            "created_at": now_utc(),
+        }
+
+        try:
+            result = await db.content_plan_queue.update_one(
+                {"source_key": source_key},
+                {"$setOnInsert": doc},
+                upsert=True,
+            )
+            if getattr(result, "upserted_id", None):
+                logger.debug("Content plan queued: plan=%s source=%s message_id=%s", plan_id, message.chat.id, message.message_id)
+        except DuplicateKeyError:
+            continue
     """Simpan post dari Channel Sumber Konten ke antrian auto content.
 
     Dipanggil dari channel_post handler saat bot mendeteksi post di source channel.
@@ -3036,6 +3113,383 @@ async def run_auto_content_job(
 
     logger.debug("Auto content job done: bot=%s trigger=%s total=%s posted=%s failed=%s", bot_username, trigger, total, posted, failed)
     return {"ok": True, "message": summary_text, "total_processed": posted + failed, "total_posted": posted, "total_failed": failed}
+
+
+# =========================
+# CONTENT PLAN — BOT CHAIN
+# =========================
+
+async def generate_chain_links(
+    bot_chain: List[str],
+    file_info: Dict[str, Any],
+    caption: Optional[str],
+    text: Optional[str],
+    source_chat_id: Optional[int],
+    source_message_id: Optional[int],
+) -> Dict[str, Any]:
+    """Generate link berantai dari bot terdalam ke bot terluar.
+
+    bot_chain = [bot_id_terdalam, ..., bot_id_terluar]
+    Bot terdalam (index 0) menyimpan media asli.
+    Bot terluar (index -1) menghasilkan link publik.
+
+    Return: { ok, public_link, chain: [{bot_id, bot_username, code, link}] }
+    """
+    if not bot_chain:
+        return {"ok": False, "error": "Bot chain kosong."}
+
+    chain_results: List[Dict[str, Any]] = []
+    prev_link: Optional[str] = None  # link dari bot sebelumnya (lebih dalam)
+
+    for i, bot_oid_str in enumerate(bot_chain):
+        # Ambil bot doc
+        try:
+            oid = ObjectId(bot_oid_str)
+        except Exception:
+            return {"ok": False, "error": f"Bot ID tidak valid: {bot_oid_str}"}
+
+        bot_doc = await db.bots.find_one({"_id": oid})
+        if not bot_doc:
+            return {"ok": False, "error": f"Bot tidak ditemukan: {bot_oid_str}"}
+
+        bot_username = str(bot_doc.get("username") or "").lstrip("@")
+        if not bot_username:
+            return {"ok": False, "error": f"Bot belum punya username: {bot_oid_str}"}
+
+        bot_object_id = str(bot_doc["_id"])
+        storage = bot_doc.get("storage_channel") or {}
+        storage_chat_id = storage.get("chat_id")
+        protect_content = bool(bot_doc.get("protect_content", False))
+
+        # Untuk bot terdalam: simpan media asli
+        # Untuk bot lainnya: simpan link dari bot sebelumnya sebagai text
+        is_deepest = (i == 0)
+
+        if is_deepest:
+            # Bot terdalam — simpan media asli
+            item_content_type = file_info.get("content_type", "text")
+            item_file_id = file_info.get("file_id")
+            item_text = text
+            item_caption = caption
+            item_storage_chat_id = None
+            item_storage_message_id = None
+            item_storage_status = "none"
+
+            # Copy ke storage kalau ada
+            if storage_chat_id and source_chat_id and source_message_id:
+                try:
+                    temp_bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+                    try:
+                        copied = await temp_bot.copy_message(
+                            chat_id=storage_chat_id,
+                            from_chat_id=source_chat_id,
+                            message_id=source_message_id,
+                            protect_content=protect_content,
+                        )
+                        item_storage_chat_id = storage_chat_id
+                        item_storage_message_id = copied.message_id
+                        item_storage_status = "ready"
+                        mark_storage_post_ignored(storage_chat_id, copied.message_id)
+                    finally:
+                        with suppress(Exception):
+                            await temp_bot.session.close()
+                except TelegramAPIError as exc:
+                    logger.warning("Chain: gagal copy ke storage bot terdalam: %s", exc)
+        else:
+            # Bot lainnya — isi konten dengan link dari bot sebelumnya
+            item_content_type = "text"
+            item_file_id = None
+            item_text = prev_link  # link bot sebelumnya
+            item_caption = None
+            item_storage_chat_id = None
+            item_storage_message_id = None
+            item_storage_status = "none"
+
+        # Generate kode unik
+        code = await generate_unique_code(bot_object_id)
+
+        item = {
+            "code": code,
+            "bot_object_id": bot_object_id,
+            "bot_id": bot_doc.get("bot_id"),
+            "bot_username": bot_username,
+            "owner_id": int(bot_doc.get("owner_id") or 0),
+            "uploader_id": None,
+            "uploader_role": "content_plan_chain",
+            "content_type": item_content_type,
+            "file_id": item_file_id,
+            "text": item_text,
+            "caption": item_caption,
+            "storage_chat_id": item_storage_chat_id,
+            "storage_message_id": item_storage_message_id,
+            "storage_status": item_storage_status,
+            "source_chat_id": source_chat_id if is_deepest else None,
+            "source_message_id": source_message_id if is_deepest else None,
+            "source_kind": "content_plan_chain",
+            "chain_depth": i,
+            "chain_total": len(bot_chain),
+            "source_refs": [],
+            "source_chain": [],
+            "origin_external": False,
+            "created_at": now_utc(),
+        }
+
+        await db.items.insert_one(item)
+        link = f"https://t.me/{bot_username}?start={code}"
+        prev_link = link
+
+        chain_results.append({
+            "bot_id": bot_object_id,
+            "bot_username": bot_username,
+            "code": code,
+            "link": link,
+            "depth": i,
+        })
+
+    # Link terluar = link dari bot terakhir di chain
+    public_link = prev_link
+    return {
+        "ok": True,
+        "public_link": public_link,
+        "chain": chain_results,
+    }
+
+
+async def run_content_plan_job(
+    plan: Dict[str, Any],
+    trigger: str = "manual",
+    batch_limit_override: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Proses antrian content plan: generate chain link + post ke Channel Distribusi."""
+    plan_id = str(plan["_id"])
+    bot_chain = plan.get("bot_chain") or []
+    distribution = plan.get("distribution_channel") or {}
+    distribution_chat_id = distribution.get("chat_id")
+    caption_template = str(plan.get("caption_template") or DEFAULT_AUTO_CONTENT_CAPTION).strip()
+    footer_text = str(plan.get("footer_text") or "").strip()
+
+    if not bot_chain:
+        return {"ok": False, "error": "Bot chain kosong."}
+    if not distribution_chat_id:
+        return {"ok": False, "error": "Channel Distribusi belum diset."}
+
+    # Bot terluar (index -1) dipakai untuk post ke distribusi
+    outer_bot_id = bot_chain[-1]
+    try:
+        outer_oid = ObjectId(outer_bot_id)
+    except Exception:
+        return {"ok": False, "error": "Bot terluar ID tidak valid."}
+
+    outer_bot_doc = await db.bots.find_one({"_id": outer_oid})
+    if not outer_bot_doc:
+        return {"ok": False, "error": "Bot terluar tidak ditemukan."}
+
+    outer_bot_username = str(outer_bot_doc.get("username") or "").lstrip("@")
+    outer_bot = Bot(outer_bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+    batch_limit = batch_limit_override or plan.get("batch_limit") or runtime_int("auto_content_batch_limit")
+    batch_limit = max(1, min(batch_limit, 500))
+    delay = runtime_float("auto_content_delay")
+
+    # Ambil antrian yang belum diproses
+    query = {"plan_id": plan_id, "processed": False}
+    cursor = db.content_plan_queue.find(query).sort("created_at", 1).limit(batch_limit)
+    items = await cursor.to_list(length=batch_limit)
+
+    if not items:
+        return {"ok": True, "message": "Tidak ada konten baru di antrian.", "total_processed": 0, "total_posted": 0, "total_failed": 0}
+
+    total = len(items)
+    # Buat job record
+    job = {
+        "plan_id": plan_id,
+        "plan_name": plan.get("name", ""),
+        "trigger": trigger,
+        "status": "running",
+        "total_queued": total,
+        "total_processed": 0,
+        "total_posted": 0,
+        "total_failed": 0,
+        "created_at": now_utc(),
+    }
+    inserted_job = await db.content_plan_jobs.insert_one(job)
+    job_id = inserted_job.inserted_id
+
+    posted = failed = 0
+
+    try:
+        for index, queue_item in enumerate(items, start=1):
+            try:
+                file_info = {
+                    "content_type": queue_item.get("content_type"),
+                    "file_id": queue_item.get("file_id"),
+                }
+                caption = queue_item.get("caption")
+                text = queue_item.get("text")
+                source_chat_id = queue_item.get("source_chat_id")
+                source_message_id = queue_item.get("source_message_id")
+                caption_text = str(caption or text or "").strip()
+                title = caption_text if caption_text else DEFAULT_AUTO_CONTENT_TITLE
+
+                # Generate chain links
+                chain_result = await generate_chain_links(
+                    bot_chain=bot_chain,
+                    file_info=file_info,
+                    caption=caption,
+                    text=text,
+                    source_chat_id=source_chat_id,
+                    source_message_id=source_message_id,
+                )
+
+                if not chain_result.get("ok"):
+                    failed += 1
+                    logger.warning("Content plan chain failed: plan=%s index=%s error=%s", plan_id, index, chain_result.get("error"))
+                    await db.content_plan_queue.update_one(
+                        {"_id": queue_item["_id"]},
+                        {"$set": {"processed": True, "processed_at": now_utc(), "error": chain_result.get("error")}},
+                    )
+                    continue
+
+                public_link = chain_result["public_link"]
+
+                # Render caption untuk post distribusi
+                rendered_caption = caption_template
+                values = {
+                    "title": title,
+                    "link": public_link,
+                    "code": chain_result["chain"][-1]["code"] if chain_result["chain"] else "",
+                    "footer": footer_text,
+                    "bot_name": str(outer_bot_doc.get("first_name") or outer_bot_username),
+                    "bot_username": outer_bot_username,
+                    "date": now_app_tz().strftime("%Y-%m-%d %H:%M") + f" {app_timezone_label()}",
+                    "index": str(index),
+                    "total": str(total),
+                    "chain_depth": str(len(bot_chain)),
+                }
+                for k, v in values.items():
+                    rendered_caption = rendered_caption.replace("{" + k + "}", str(v))
+                rendered_caption = re.sub(r"\n{3,}", "\n\n", rendered_caption).strip()
+
+                caption_payload = parse_bcast_text_and_buttons(rendered_caption)
+                post_caption = caption_payload.get("text") or rendered_caption
+                post_reply_markup = caption_payload.get("reply_markup")
+
+                # Post ke Channel Distribusi menggunakan bot terluar
+                content_type = queue_item.get("content_type")
+                file_id = queue_item.get("file_id")
+                protect_content = bool(outer_bot_doc.get("protect_content", False))
+
+                if content_type == "text":
+                    await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
+                elif content_type == "photo" and file_id:
+                    await outer_bot.send_photo(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
+                elif content_type == "video" and file_id:
+                    await outer_bot.send_video(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
+                elif content_type == "document" and file_id:
+                    await outer_bot.send_document(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
+                elif content_type == "audio" and file_id:
+                    await outer_bot.send_audio(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
+                elif content_type == "animation" and file_id:
+                    await outer_bot.send_animation(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
+                elif file_id:
+                    if content_type == "sticker":
+                        await outer_bot.send_sticker(distribution_chat_id, file_id, reply_markup=post_reply_markup)
+                    elif content_type == "voice":
+                        await outer_bot.send_voice(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup)
+                    elif content_type == "video_note":
+                        await outer_bot.send_video_note(distribution_chat_id, file_id)
+                    if post_caption and content_type in ("sticker", "video_note"):
+                        await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
+                else:
+                    await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
+
+                posted += 1
+                logger.debug("Content plan posted: plan=%s index=%s/%s chain=%s public_link=%s", plan_id, index, total, len(bot_chain), public_link)
+
+            except TelegramAPIError as exc:
+                failed += 1
+                logger.warning("Content plan post failed: plan=%s index=%s error=%s", plan_id, index, exc)
+            except Exception:
+                failed += 1
+                logger.exception("Content plan unexpected error: plan=%s index=%s", plan_id, index)
+
+            # Tandai processed
+            await db.content_plan_queue.update_one(
+                {"_id": queue_item["_id"]},
+                {"$set": {"processed": True, "processed_at": now_utc()}},
+            )
+
+            if delay > 0 and index < total:
+                await asyncio.sleep(delay)
+
+    finally:
+        with suppress(Exception):
+            await outer_bot.session.close()
+
+    # Update job record
+    await db.content_plan_jobs.update_one(
+        {"_id": job_id},
+        {"$set": {
+            "status": "done",
+            "total_processed": posted + failed,
+            "total_posted": posted,
+            "total_failed": failed,
+            "finished_at": now_utc(),
+        }},
+    )
+
+    summary = (
+        f"✅ <b>Content Plan Selesai</b> — {plan.get('name', '')}\n\n"
+        f"Total: <b>{total}</b> | Berhasil: <b>{posted}</b> | Gagal: <b>{failed}</b>\n"
+        f"Chain: <b>{len(bot_chain)} bot</b> | Trigger: <b>{trigger}</b>"
+    )
+    logger.debug("Content plan job done: plan=%s trigger=%s total=%s posted=%s failed=%s", plan_id, trigger, total, posted, failed)
+    return {"ok": True, "message": summary, "total_processed": posted + failed, "total_posted": posted, "total_failed": failed}
+
+
+async def _content_plan_scheduler():
+    """Background scheduler: jalankan content plan harian sesuai jadwal masing-masing."""
+    while True:
+        try:
+            if db is None:
+                await asyncio.sleep(60)
+                continue
+
+            now = now_app_tz()
+            today = now.strftime("%Y-%m-%d")
+
+            plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
+            for plan in plans:
+                plan_id = str(plan["_id"])
+                target_hour = int(plan.get("schedule_hour") or runtime_int("auto_content_hour"))
+                target_minute = int(plan.get("schedule_minute") or runtime_int("auto_content_minute"))
+
+                if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                    flag_id = f"cp_{plan_id}_{today}"
+                    flag = await db.auto_content_flags.find_one({"_id": flag_id})
+                    if not flag:
+                        logger.info("Content plan scheduler: running plan '%s'", plan.get("name"))
+                        try:
+                            await run_content_plan_job(plan, trigger="scheduled")
+                        except Exception as exc:
+                            logger.exception("Content plan scheduler error: plan=%s error=%s", plan_id, exc)
+                        await db.auto_content_flags.update_one(
+                            {"_id": flag_id},
+                            {"$set": {"done": True, "at": now_utc()}},
+                            upsert=True,
+                        )
+                        await asyncio.sleep(2)
+
+            await asyncio.sleep(60)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Content plan scheduler error: %s", exc)
+            await asyncio.sleep(60)
+
+
+_content_plan_scheduler_task: Optional[asyncio.Task] = None
 
 
 async def _auto_content_scheduler():
@@ -3598,6 +4052,8 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         await import_storage_channel_post(message, bot_doc, bot_object_id)
         # Auto Content: queue media dari Channel Sumber Konten
         await queue_auto_content_post(message, bot_doc, bot_object_id)
+        # Content Plan: queue media dari Channel Sumber ke content plan
+        await queue_content_plan_post(message, bot_doc, bot_object_id)
 
     @router.message()
     async def on_owner_upload(message: Message):
@@ -3618,6 +4074,17 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 if source_chat_id and str(message.chat.id) == str(source_chat_id):
                     await queue_auto_content_post(message, bot_doc, bot_object_id)
                     return  # Jangan proses sebagai owner upload
+
+            # Content Plan: cek apakah group ini adalah sumber salah satu content plan
+            if db is not None:
+                plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
+                for plan in plans:
+                    source_ch = plan.get("source_channel") or {}
+                    if str(message.chat.id) == str(source_ch.get("chat_id", "")):
+                        bot_chain = plan.get("bot_chain") or []
+                        if bot_object_id in bot_chain:
+                            await queue_content_plan_post(message, bot_doc, bot_object_id)
+                            return  # Jangan proses sebagai owner upload
 
         track_bot_user_from_message(message, bot_doc, bot_object_id)
 
@@ -4034,6 +4501,11 @@ async def on_startup():
         _auto_content_scheduler_task = asyncio.create_task(_auto_content_scheduler())
         logger.info("Auto content scheduler started (daily at %02d:%02d WIB)", runtime_int("auto_content_hour"), runtime_int("auto_content_minute"))
 
+    # Start content plan scheduler
+    global _content_plan_scheduler_task
+    _content_plan_scheduler_task = asyncio.create_task(_content_plan_scheduler())
+    logger.info("Content plan scheduler started.")
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
@@ -4051,6 +4523,12 @@ async def on_shutdown():
         _auto_content_scheduler_task.cancel()
         with suppress(asyncio.CancelledError):
             await _auto_content_scheduler_task
+    # Cancel content plan scheduler
+    global _content_plan_scheduler_task
+    if _content_plan_scheduler_task:
+        _content_plan_scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _content_plan_scheduler_task
     # Jangan hapus webhook saat container restart normal; cukup tutup session lokal.
     # Kalau webhook dihapus saat deploy, bot bisa terlihat mati sampai auto-start selesai.
     for key in list(bot_runners.keys()):
@@ -4796,6 +5274,207 @@ async def validate_auto_content(bot_id: str, _: bool = Depends(require_admin), _
         await temp_bot.session.close()
 
     return result
+
+
+# =========================
+# CONTENT PLAN API (BOT CHAIN)
+# =========================
+
+@app.get("/api/content-plans")
+async def list_content_plans(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """List semua content plan."""
+    plans = await db.content_plans.find({}).sort("created_at", -1).to_list(length=200)
+    # Tambah queue count per plan
+    result = []
+    for plan in plans:
+        plan_id = str(plan["_id"])
+        queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+        serialized = serialize_doc(plan)
+        serialized["queue_count"] = queue_count
+        result.append(serialized)
+    # Ambil semua bot terdaftar untuk keperluan select di frontend
+    bots = await db.bots.find({}, {"_id": 1, "username": 1, "first_name": 1, "bot_id": 1}).to_list(length=100)
+    return {
+        "plans": result,
+        "bots": [serialize_doc(b) for b in bots],
+    }
+
+
+@app.post("/api/content-plans")
+async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Buat content plan baru."""
+    # Validasi bot chain — semua bot harus terdaftar di panel
+    for bot_oid_str in payload.bot_chain:
+        try:
+            oid = ObjectId(bot_oid_str)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Bot ID tidak valid: {bot_oid_str}")
+        bot_doc = await db.bots.find_one({"_id": oid})
+        if not bot_doc:
+            raise HTTPException(status_code=400, detail=f"Bot tidak ditemukan: {bot_oid_str}")
+
+    # Bot terluar (index -1) resolve source & distribution channel
+    outer_bot_id = payload.bot_chain[-1]
+    outer_oid = ObjectId(outer_bot_id)
+    outer_bot_doc = await db.bots.find_one({"_id": outer_oid})
+    outer_bot = await get_bot_instance(outer_bot_doc)
+
+    # Bot terdalam (index 0) resolve source channel
+    inner_bot_id = payload.bot_chain[0]
+    inner_oid = ObjectId(inner_bot_id)
+    inner_bot_doc = await db.bots.find_one({"_id": inner_oid})
+    inner_bot = await get_bot_instance(inner_bot_doc)
+
+    try:
+        source = await resolve_channel(payload.source_channel, inner_bot, usage="required")
+        distribution = await resolve_storage_channel_pending(payload.distribution_channel, outer_bot)
+    finally:
+        with suppress(Exception):
+            await outer_bot.session.close()
+        with suppress(Exception):
+            await inner_bot.session.close()
+
+    doc = {
+        "name": str(payload.name).strip(),
+        "bot_chain": payload.bot_chain,
+        "source_channel": source,
+        "distribution_channel": distribution,
+        "batch_limit": max(1, min(payload.batch_limit or runtime_int("auto_content_batch_limit"), 500)),
+        "schedule_hour": payload.schedule_hour if payload.schedule_hour is not None else runtime_int("auto_content_hour"),
+        "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
+        "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
+        "footer_text": (str(payload.footer_text or "").strip())[:1000],
+        "enabled": payload.enabled,
+        "created_at": now_utc(),
+        "updated_at": now_utc(),
+    }
+
+    result = await db.content_plans.insert_one(doc)
+    saved = await db.content_plans.find_one({"_id": result.inserted_id})
+    return {"message": f"Content plan '{doc['name']}' dibuat.", "plan": serialize_doc(saved)}
+
+
+@app.get("/api/content-plans/{plan_id}")
+async def get_content_plan(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Detail satu content plan."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan")
+    queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+    serialized = serialize_doc(plan)
+    serialized["queue_count"] = queue_count
+    return serialized
+
+
+@app.put("/api/content-plans/{plan_id}")
+async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Update content plan."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan")
+
+    for bot_oid_str in payload.bot_chain:
+        try:
+            bot_oid = ObjectId(bot_oid_str)
+        except Exception:
+            raise HTTPException(status_code=400, detail=f"Bot ID tidak valid: {bot_oid_str}")
+        if not await db.bots.find_one({"_id": bot_oid}):
+            raise HTTPException(status_code=400, detail=f"Bot tidak ditemukan: {bot_oid_str}")
+
+    outer_bot_doc = await db.bots.find_one({"_id": ObjectId(payload.bot_chain[-1])})
+    inner_bot_doc = await db.bots.find_one({"_id": ObjectId(payload.bot_chain[0])})
+    outer_bot = await get_bot_instance(outer_bot_doc)
+    inner_bot = await get_bot_instance(inner_bot_doc)
+
+    try:
+        source = await resolve_channel(payload.source_channel, inner_bot, usage="required")
+        distribution = await resolve_storage_channel_pending(payload.distribution_channel, outer_bot)
+    finally:
+        with suppress(Exception):
+            await outer_bot.session.close()
+        with suppress(Exception):
+            await inner_bot.session.close()
+
+    updates = {
+        "name": str(payload.name).strip(),
+        "bot_chain": payload.bot_chain,
+        "source_channel": source,
+        "distribution_channel": distribution,
+        "batch_limit": max(1, min(payload.batch_limit or runtime_int("auto_content_batch_limit"), 500)),
+        "schedule_hour": payload.schedule_hour if payload.schedule_hour is not None else runtime_int("auto_content_hour"),
+        "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
+        "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
+        "footer_text": (str(payload.footer_text or "").strip())[:1000],
+        "enabled": payload.enabled,
+        "updated_at": now_utc(),
+    }
+    await db.content_plans.update_one({"_id": oid}, {"$set": updates})
+    saved = await db.content_plans.find_one({"_id": oid})
+    return {"message": "Content plan diperbarui.", "plan": serialize_doc(saved)}
+
+
+@app.delete("/api/content-plans/{plan_id}")
+async def delete_content_plan(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus content plan."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    result = await db.content_plans.delete_one({"_id": oid})
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan")
+    return {"message": "Content plan dihapus."}
+
+
+@app.post("/api/content-plans/{plan_id}/trigger")
+async def trigger_content_plan(plan_id: str, payload: ContentPlanTriggerRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Trigger manual content plan dari panel."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan")
+    if not plan.get("enabled"):
+        raise HTTPException(status_code=400, detail="Content plan belum diaktifkan.")
+
+    queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+    if queue_count == 0:
+        return {"ok": True, "message": "Tidak ada konten baru di antrian.", "total_processed": 0, "total_posted": 0}
+
+    result = await run_content_plan_job(plan, trigger="manual_api", batch_limit_override=payload.batch_limit)
+    return result
+
+
+@app.get("/api/content-plans/{plan_id}/history")
+async def content_plan_history(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Riwayat job content plan."""
+    jobs = await db.content_plan_jobs.find({"plan_id": plan_id}).sort("created_at", -1).limit(20).to_list(length=20)
+    return {"jobs": [serialize_doc(job) for job in jobs]}
+
+
+@app.post("/api/content-plans/{plan_id}/toggle")
+async def toggle_content_plan(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Toggle enable/disable content plan."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan")
+    new_state = not bool(plan.get("enabled", False))
+    await db.content_plans.update_one({"_id": oid}, {"$set": {"enabled": new_state, "updated_at": now_utc()}})
+    return {"message": f"Content plan {'diaktifkan' if new_state else 'dinonaktifkan'}.", "enabled": new_state}
 
 
 # =========================
