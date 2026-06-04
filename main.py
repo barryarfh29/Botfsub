@@ -3399,6 +3399,7 @@ async def run_content_plan_job(
     job_id = inserted_job.inserted_id
 
     posted = failed = 0
+    last_error = ""
 
     try:
         for index, queue_item in enumerate(items, start=1):
@@ -3426,10 +3427,11 @@ async def run_content_plan_job(
 
                 if not chain_result.get("ok"):
                     failed += 1
-                    logger.warning("Content plan chain failed: plan=%s index=%s error=%s", plan_id, index, chain_result.get("error"))
+                    last_error = chain_result.get("error", "Chain generation failed")
+                    logger.error("Content plan chain failed: plan=%s index=%s error=%s", plan_id, index, last_error)
                     await db.content_plan_queue.update_one(
                         {"_id": queue_item["_id"]},
-                        {"$set": {"processed": True, "processed_at": now_utc(), "error": chain_result.get("error")}},
+                        {"$set": {"processed": True, "processed_at": now_utc(), "error": last_error}},
                     )
                     continue
 
@@ -3493,10 +3495,12 @@ async def run_content_plan_job(
 
             except TelegramAPIError as exc:
                 failed += 1
-                logger.warning("Content plan post failed: plan=%s index=%s error=%s", plan_id, index, exc)
-            except Exception:
+                last_error = f"TelegramAPI: {exc}"
+                logger.error("Content plan post failed: plan=%s index=%s error=%s", plan_id, index, exc)
+            except Exception as exc:
                 failed += 1
-                logger.exception("Content plan unexpected error: plan=%s index=%s", plan_id, index)
+                last_error = f"Unexpected: {exc}"
+                logger.error("Content plan unexpected error: plan=%s index=%s error=%s", plan_id, index, exc, exc_info=True)
 
             # Tandai processed
             await db.content_plan_queue.update_one(
@@ -3529,7 +3533,7 @@ async def run_content_plan_job(
         f"Chain: <b>{len(bot_chain)} bot</b> | Trigger: <b>{trigger}</b>"
     )
     logger.debug("Content plan job done: plan=%s trigger=%s total=%s posted=%s failed=%s", plan_id, trigger, total, posted, failed)
-    return {"ok": True, "message": summary, "total_processed": posted + failed, "total_posted": posted, "total_failed": failed}
+    return {"ok": True, "message": summary, "total_processed": posted + failed, "total_posted": posted, "total_failed": failed, "last_error": last_error}
 
 
 async def _content_plan_scheduler():
@@ -4205,11 +4209,14 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                     )
                     posted = result.get("total_posted", 0)
                     failed = result.get("total_failed", 0)
-                    results_summary.append(
-                        f"✅ <b>{plan.get('name')}</b> — {posted} berhasil, {failed} gagal"
-                    )
+                    error_detail = result.get("last_error", "")
+                    line = f"✅ <b>{plan.get('name')}</b> — {posted} berhasil, {failed} gagal"
+                    if failed and error_detail:
+                        line += f"\n   ⚠️ <code>{error_detail[:150]}</code>"
+                    results_summary.append(line)
                 except Exception as exc:
-                    results_summary.append(f"❌ <b>{plan.get('name')}</b> — {str(exc)[:100]}")
+                    logger.error("buatkonten job exception: plan=%s error=%s", plan.get("name"), exc, exc_info=True)
+                    results_summary.append(f"❌ <b>{plan.get('name')}</b> — {str(exc)[:150]}")
                 await asyncio.sleep(1)
 
             # Kirim summary akhir
