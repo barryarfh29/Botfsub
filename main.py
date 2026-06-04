@@ -4039,85 +4039,104 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             plan_list = "\n".join(plan_lines)
             await message.answer(
                 f"📋 <b>Content Plan Tersedia:</b>\n\n{plan_list}\n\n"
-                f"Format: <code>/buatkonten [jumlah] [nama_plan]</code>\n"
-                f"Contoh: <code>/buatkonten 1 list</code>"
+                f"Format: <code>/buatkonten [jumlah] [plan1] [plan2] ...</code>\n"
+                f"Contoh 1 plan: <code>/buatkonten 1 LIST1</code>\n"
+                f"Contoh multi: <code>/buatkonten 1 LIST1 LIST2 LIST3</code>"
             )
             return
 
-        # Parse jumlah dan nama plan
+        # Parse jumlah dan nama plan (bisa multi-plan)
         batch_str = args[1]
-        plan_name = args[2].strip()
+        plan_names_raw = args[2].strip().split()  # split spasi untuk multi-plan
 
         try:
             batch_limit = max(1, min(int(batch_str), 500))
         except ValueError:
             await message.answer(
                 "❌ Format salah.\n\n"
-                "Format: <code>/buatkonten [jumlah] [nama_plan]</code>\n"
-                "Contoh: <code>/buatkonten 1 list</code>"
+                "Format: <code>/buatkonten [jumlah] [plan1] [plan2] ...</code>\n"
+                "Contoh: <code>/buatkonten 1 LIST1 LIST2 LIST3</code>"
             )
             return
 
-        # Cari plan berdasarkan nama (case-insensitive)
-        plan = await db.content_plans.find_one({
-            "name": {"$regex": f"^{re.escape(plan_name)}$", "$options": "i"},
-            "enabled": True,
-        })
+        # Cari semua plan yang diminta
+        found_plans: List[Dict[str, Any]] = []
+        not_found_names: List[str] = []
 
-        if not plan:
-            # Coba cari partial match
+        for plan_name in plan_names_raw:
+            plan_name = plan_name.strip()
+            if not plan_name:
+                continue
+            # Cari exact match dulu
             plan = await db.content_plans.find_one({
-                "name": {"$regex": re.escape(plan_name), "$options": "i"},
+                "name": {"$regex": f"^{re.escape(plan_name)}$", "$options": "i"},
                 "enabled": True,
             })
+            if not plan:
+                # Coba partial match
+                plan = await db.content_plans.find_one({
+                    "name": {"$regex": re.escape(plan_name), "$options": "i"},
+                    "enabled": True,
+                })
+            if plan:
+                found_plans.append(plan)
+            else:
+                not_found_names.append(plan_name)
 
-        if not plan:
+        if not found_plans:
             plans_all = await db.content_plans.find({"enabled": True}, {"name": 1}).to_list(length=50)
-            plan_names = ", ".join([f"<code>{p.get('name', '')}</code>" for p in plans_all]) or "—"
+            plan_names_list = ", ".join([f"<code>{p.get('name', '')}</code>" for p in plans_all]) or "—"
             await message.answer(
-                f"❌ Content Plan <b>'{plan_name}'</b> tidak ditemukan atau belum aktif.\n\n"
-                f"Plan tersedia: {plan_names}"
+                f"❌ Tidak ada plan yang ditemukan.\n\n"
+                f"Plan tersedia: {plan_names_list}"
             )
             return
 
-        plan_id = str(plan["_id"])
-        queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+        # Kirim progress
+        plan_info_lines = []
+        for p in found_plans:
+            q = await db.content_plan_queue.count_documents({"plan_id": str(p["_id"]), "processed": False})
+            plan_info_lines.append(f"• <b>{p.get('name')}</b> — {q} antrian | {len(p.get('bot_chain', []))} bot chain")
 
-        if queue_count == 0:
-            await message.answer(
-                f"ℹ️ Plan <b>'{plan.get('name')}'</b> tidak ada konten di antrian.\n\n"
-                f"Upload media ke Channel Sumber plan ini dulu."
-            )
-            return
-
-        actual_batch = min(batch_limit, queue_count)
-        progress_msg = await message.answer(
-            f"⏳ Memproses <b>{actual_batch}</b> konten dari plan <b>'{plan.get('name')}'</b>...\n"
-            f"Chain: <b>{len(plan.get('bot_chain', []))} bot</b>\n"
-            f"Antrian: <b>{queue_count}</b> media"
+        progress_text = (
+            f"⏳ Memproses <b>{len(found_plans)} plan</b> × {batch_limit} konten...\n\n"
+            + "\n".join(plan_info_lines)
         )
+        if not_found_names:
+            progress_text += f"\n\n⚠️ Tidak ditemukan: {', '.join(not_found_names)}"
+        await message.answer(progress_text)
 
-        async def _run_plan():
-            try:
-                result = await run_content_plan_job(
-                    plan,
-                    trigger="manual_command",
-                    batch_limit_override=actual_batch,
-                )
-                summary = (
-                    f"✅ <b>Selesai!</b> Plan: <b>{plan.get('name')}</b>\n\n"
-                    f"Berhasil: <b>{result.get('total_posted', 0)}</b>\n"
-                    f"Gagal: <b>{result.get('total_failed', 0)}</b>\n"
-                    f"Chain: <b>{len(plan.get('bot_chain', []))} bot</b>"
-                )
-                with suppress(TelegramAPIError):
-                    await message.answer(summary)
-            except Exception as exc:
-                logger.exception("Content plan command error: %s", exc)
-                with suppress(TelegramAPIError):
-                    await message.answer(f"❌ Gagal: {str(exc)[:200]}")
+        # Jalankan semua plan secara berurutan
+        async def _run_multi_plans():
+            results_summary = []
+            for plan in found_plans:
+                plan_id = str(plan["_id"])
+                queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+                if queue_count == 0:
+                    results_summary.append(f"⏭ <b>{plan.get('name')}</b> — antrian kosong, dilewati")
+                    continue
+                actual_batch = min(batch_limit, queue_count)
+                try:
+                    result = await run_content_plan_job(
+                        plan,
+                        trigger="manual_command",
+                        batch_limit_override=actual_batch,
+                    )
+                    posted = result.get("total_posted", 0)
+                    failed = result.get("total_failed", 0)
+                    results_summary.append(
+                        f"✅ <b>{plan.get('name')}</b> — {posted} berhasil, {failed} gagal"
+                    )
+                except Exception as exc:
+                    results_summary.append(f"❌ <b>{plan.get('name')}</b> — {str(exc)[:100]}")
+                await asyncio.sleep(1)
 
-        asyncio.create_task(_run_plan())
+            # Kirim summary akhir
+            summary = "📊 <b>Hasil Buat Konten:</b>\n\n" + "\n".join(results_summary)
+            with suppress(TelegramAPIError):
+                await message.answer(summary)
+
+        asyncio.create_task(_run_multi_plans())
 
     @router.message(Command("bcast"))
     async def on_broadcast(message: Message):
