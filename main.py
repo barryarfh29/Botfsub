@@ -534,6 +534,17 @@ class ContentPlanTriggerRequest(BaseModel):
     batch_limit: Optional[int] = None
 
 
+class ThumbnailCaptionUploadRequest(BaseModel):
+    plan_id: str = Field(..., min_length=1)
+    caption: str = Field(..., min_length=1)
+    # file_id akan diisi setelah upload foto ke bot
+
+
+class ThumbnailCaptionBulkRequest(BaseModel):
+    plan_id: str = Field(..., min_length=1)
+    items: List[Dict[str, str]] = Field(...)  # [{"caption": "...", "file_id": "..."}]
+
+
 class AssistantSendCodeRequest(BaseModel):
     phone: str = Field(..., min_length=5)
 
@@ -1471,6 +1482,9 @@ async def ensure_indexes():
     await db.content_plan_queue.create_index("source_key", unique=True)
     await db.content_plan_queue.create_index([("plan_id", 1), ("processed", 1), ("created_at", 1)])
     await db.content_plan_jobs.create_index([("plan_id", 1), ("created_at", -1)])
+    # Thumbnail + Caption pool (anti-duplikat)
+    await db.content_thumbnails.create_index([("plan_id", 1), ("used", 1), ("created_at", 1)])
+    await db.content_thumbnails.create_index([("plan_id", 1), ("used_at", 1)])
     # Barter checker — wrapped to prevent index conflict crash
     for _idx in [
         lambda: db.barter_lists.create_index("created_at"),
@@ -3259,6 +3273,42 @@ async def generate_chain_links(
     }
 
 
+async def pick_thumbnail_caption(plan_id: str) -> Optional[Dict[str, Any]]:
+    """Ambil 1 thumbnail+caption yang belum pernah dipakai (random). Tandai sebagai used.
+
+    Anti-duplikat: sekali dipakai, tidak akan terpilih lagi sampai di-reset.
+    """
+    # Ambil semua yang belum dipakai
+    unused = await db.content_thumbnails.find(
+        {"plan_id": plan_id, "used": False}
+    ).to_list(length=1000)
+
+    if not unused:
+        return None
+
+    # Random pick
+    import random
+    pick = random.choice(unused)
+
+    # Tandai sebagai used
+    await db.content_thumbnails.update_one(
+        {"_id": pick["_id"]},
+        {"$set": {"used": True, "used_at": now_utc()}},
+    )
+
+    return pick
+
+
+async def pick_media_from_queue(plan_id: str) -> Optional[Dict[str, Any]]:
+    """Ambil 1 media dari antrian yang belum diproses. Anti-duplikat via processed flag."""
+    item = await db.content_plan_queue.find_one_and_update(
+        {"plan_id": plan_id, "processed": False},
+        {"$set": {"processed": True, "processed_at": now_utc()}},
+        sort=[("created_at", 1)],
+    )
+    return item
+
+
 async def run_content_plan_job(
     plan: Dict[str, Any],
     trigger: str = "manual",
@@ -3356,10 +3406,21 @@ async def run_content_plan_job(
 
                 public_link = chain_result["public_link"]
 
+                # Ambil thumbnail+caption dari pool (anti-duplikat)
+                thumb_pair = await pick_thumbnail_caption(plan_id)
+                if thumb_pair:
+                    # Pakai thumbnail+caption dari pool
+                    post_title = str(thumb_pair.get("caption") or title)
+                    thumb_file_id = thumb_pair.get("file_id")
+                else:
+                    # Fallback: pakai caption dari media asli, tanpa thumbnail
+                    post_title = title
+                    thumb_file_id = None
+
                 # Render caption untuk post distribusi
                 rendered_caption = caption_template
                 values = {
-                    "title": title,
+                    "title": post_title,
                     "link": public_link,
                     "code": chain_result["chain"][-1]["code"] if chain_result["chain"] else "",
                     "footer": footer_text,
@@ -3379,33 +3440,24 @@ async def run_content_plan_job(
                 post_reply_markup = caption_payload.get("reply_markup")
 
                 # Post ke Channel Distribusi menggunakan bot terluar
-                content_type = queue_item.get("content_type")
-                file_id = queue_item.get("file_id")
                 protect_content = bool(outer_bot_doc.get("protect_content", False))
 
-                if content_type == "text":
-                    await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
-                elif content_type == "photo" and file_id:
-                    await outer_bot.send_photo(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
-                elif content_type == "video" and file_id:
-                    await outer_bot.send_video(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
-                elif content_type == "document" and file_id:
-                    await outer_bot.send_document(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
-                elif content_type == "audio" and file_id:
-                    await outer_bot.send_audio(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
-                elif content_type == "animation" and file_id:
-                    await outer_bot.send_animation(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup, protect_content=protect_content)
-                elif file_id:
-                    if content_type == "sticker":
-                        await outer_bot.send_sticker(distribution_chat_id, file_id, reply_markup=post_reply_markup)
-                    elif content_type == "voice":
-                        await outer_bot.send_voice(distribution_chat_id, file_id, caption=post_caption[:1024], reply_markup=post_reply_markup)
-                    elif content_type == "video_note":
-                        await outer_bot.send_video_note(distribution_chat_id, file_id)
-                    if post_caption and content_type in ("sticker", "video_note"):
-                        await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
+                if thumb_file_id:
+                    # Ada thumbnail dari pool → kirim sebagai foto + caption
+                    send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
+                    await outer_bot.send_photo(
+                        distribution_chat_id, thumb_file_id,
+                        caption=send_caption,
+                        reply_markup=post_reply_markup,
+                        protect_content=protect_content,
+                    )
                 else:
-                    await outer_bot.send_message(distribution_chat_id, post_caption, reply_markup=post_reply_markup)
+                    # Tidak ada thumbnail → kirim teks saja
+                    await outer_bot.send_message(
+                        distribution_chat_id, post_caption,
+                        reply_markup=post_reply_markup,
+                        disable_web_page_preview=True,
+                    )
 
                 posted += 1
                 logger.debug("Content plan posted: plan=%s index=%s/%s chain=%s public_link=%s", plan_id, index, total, len(bot_chain), public_link)
@@ -5635,6 +5687,195 @@ async def toggle_content_plan(plan_id: str, _: bool = Depends(require_admin), __
     new_state = not bool(plan.get("enabled", False))
     await db.content_plans.update_one({"_id": oid}, {"$set": {"enabled": new_state, "updated_at": now_utc()}})
     return {"message": f"Content plan {'diaktifkan' if new_state else 'dinonaktifkan'}.", "enabled": new_state}
+
+
+# =========================
+# THUMBNAIL + CAPTION POOL API
+# =========================
+
+@app.get("/api/content-plans/{plan_id}/thumbnails")
+async def list_thumbnails(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """List semua thumbnail+caption pair untuk plan ini."""
+    docs = await db.content_thumbnails.find({"plan_id": plan_id}).sort("created_at", -1).to_list(length=500)
+    total = len(docs)
+    used = len([d for d in docs if d.get("used")])
+    available = total - used
+    return {
+        "items": [serialize_doc(d) for d in docs],
+        "total": total,
+        "used": used,
+        "available": available,
+    }
+
+
+@app.post("/api/content-plans/{plan_id}/thumbnails")
+async def add_thumbnail(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Tambah thumbnail+caption pair.
+
+    Body JSON: { "caption": "...", "file_id": "..." }
+    file_id didapat dari upload foto ke bot via endpoint /api/upload-thumbnail.
+    """
+    body = await request.json()
+    caption = str(body.get("caption") or "").strip()
+    file_id = str(body.get("file_id") or "").strip()
+
+    if not caption:
+        raise HTTPException(status_code=400, detail="Caption wajib diisi.")
+    if not file_id:
+        raise HTTPException(status_code=400, detail="file_id wajib diisi. Upload thumbnail dulu via /api/upload-thumbnail.")
+
+    # Validasi plan exists
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid.")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan.")
+
+    doc = {
+        "plan_id": plan_id,
+        "caption": caption[:3000],
+        "file_id": file_id,
+        "used": False,
+        "used_at": None,
+        "created_at": now_utc(),
+    }
+    result = await db.content_thumbnails.insert_one(doc)
+    saved = await db.content_thumbnails.find_one({"_id": result.inserted_id})
+    return {"message": "Thumbnail+caption ditambahkan.", "item": serialize_doc(saved)}
+
+
+@app.post("/api/content-plans/{plan_id}/thumbnails/bulk")
+async def add_thumbnails_bulk(plan_id: str, payload: ThumbnailCaptionBulkRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Tambah banyak thumbnail+caption pair sekaligus."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid.")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan.")
+
+    added = 0
+    for item in payload.items:
+        caption = str(item.get("caption") or "").strip()
+        file_id = str(item.get("file_id") or "").strip()
+        if not caption or not file_id:
+            continue
+        doc = {
+            "plan_id": plan_id,
+            "caption": caption[:3000],
+            "file_id": file_id,
+            "used": False,
+            "used_at": None,
+            "created_at": now_utc(),
+        }
+        await db.content_thumbnails.insert_one(doc)
+        added += 1
+
+    return {"message": f"{added} thumbnail+caption ditambahkan.", "added": added}
+
+
+@app.delete("/api/content-plans/{plan_id}/thumbnails/{thumb_id}")
+async def delete_thumbnail(plan_id: str, thumb_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus 1 thumbnail+caption pair."""
+    try:
+        oid = ObjectId(thumb_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Thumbnail ID tidak valid.")
+    result = await db.content_thumbnails.delete_one({"_id": oid, "plan_id": plan_id})
+    if not result.deleted_count:
+        raise HTTPException(status_code=404, detail="Thumbnail tidak ditemukan.")
+    return {"message": "Thumbnail dihapus."}
+
+
+@app.post("/api/content-plans/{plan_id}/thumbnails/reset")
+async def reset_thumbnails(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Reset semua thumbnail jadi belum dipakai (bisa dipakai ulang)."""
+    result = await db.content_thumbnails.update_many(
+        {"plan_id": plan_id, "used": True},
+        {"$set": {"used": False, "used_at": None}},
+    )
+    return {"message": f"{result.modified_count} thumbnail di-reset.", "reset_count": result.modified_count}
+
+
+@app.delete("/api/content-plans/{plan_id}/thumbnails")
+async def delete_all_thumbnails(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus semua thumbnail+caption untuk plan ini."""
+    result = await db.content_thumbnails.delete_many({"plan_id": plan_id})
+    return {"message": f"{result.deleted_count} thumbnail dihapus.", "deleted": result.deleted_count}
+
+
+@app.post("/api/upload-thumbnail")
+async def upload_thumbnail_to_bot(request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Upload foto thumbnail via multipart form. Bot pertama yang aktif dipakai untuk upload.
+
+    Form fields:
+    - file: foto file (multipart)
+    - bot_id: (opsional) bot_object_id yang dipakai untuk upload. Kalau kosong, pakai bot pertama yang running.
+
+    Return: { file_id: "..." } — file_id ini yang disimpan di thumbnail pair.
+    """
+    from fastapi import UploadFile, File as FastAPIFile
+    import io
+
+    form = await request.form()
+    file = form.get("file")
+    bot_id = str(form.get("bot_id") or "").strip()
+
+    if not file:
+        raise HTTPException(status_code=400, detail="File foto wajib diupload.")
+
+    file_content = await file.read()
+    if not file_content:
+        raise HTTPException(status_code=400, detail="File kosong.")
+    if len(file_content) > 10 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File terlalu besar (max 10MB).")
+
+    # Ambil bot untuk upload
+    if bot_id:
+        try:
+            bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
+        except Exception:
+            bot_doc = None
+    else:
+        bot_doc = await db.bots.find_one({"is_running": True})
+
+    if not bot_doc or not bot_doc.get("token"):
+        raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload. Start minimal 1 bot dulu.")
+
+    # Upload foto ke Telegram via bot → dapat file_id
+    bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    try:
+        # Kirim ke Saved Messages bot (chat_id = bot_id)
+        owner_id = int(bot_doc.get("owner_id") or 0)
+        if not owner_id:
+            raise HTTPException(status_code=400, detail="Bot belum punya owner_id. Set Default Owner dulu.")
+
+        filename = str(getattr(file, "filename", "thumbnail.jpg") or "thumbnail.jpg")
+        photo_file = BufferedInputFile(file_content, filename=filename)
+        msg = await bot.send_photo(
+            chat_id=owner_id,
+            photo=photo_file,
+            caption="🖼 Thumbnail uploaded via panel",
+        )
+
+        if not msg.photo:
+            raise HTTPException(status_code=500, detail="Upload gagal — tidak ada foto di response.")
+
+        file_id = msg.photo[-1].file_id
+
+        # Hapus pesan agar tidak spam
+        with suppress(TelegramAPIError):
+            await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
+
+        return {"file_id": file_id, "filename": filename}
+    except TelegramAPIError as exc:
+        raise HTTPException(status_code=400, detail=f"Upload gagal: {exc}")
+    finally:
+        with suppress(Exception):
+            await bot.session.close()
 
 
 # =========================
