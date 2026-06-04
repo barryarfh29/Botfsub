@@ -1481,6 +1481,7 @@ async def ensure_indexes():
     await db.content_plans.create_index("created_at")
     await db.content_plan_queue.create_index("source_key", unique=True)
     await db.content_plan_queue.create_index([("plan_id", 1), ("processed", 1), ("created_at", 1)])
+    await db.content_plan_queue.create_index("global_source_key")
     await db.content_plan_jobs.create_index([("plan_id", 1), ("created_at", -1)])
     # Thumbnail + Caption pool (anti-duplikat)
     await db.content_thumbnails.create_index([("plan_id", 1), ("used", 1), ("created_at", 1)])
@@ -2781,9 +2782,10 @@ async def import_storage_channel_post(message: Message, bot_doc: Dict[str, Any],
 
 
 async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
-    """Simpan post dari Channel/Group Sumber ke antrian content plan yang relevan.
+    """Simpan post dari Channel/Group Sumber ke antrian content plan.
 
-    Satu post bisa masuk ke beberapa content plan sekaligus kalau source channel-nya sama.
+    ANTI-DUPLIKAT: 1 media hanya masuk ke 1 plan (plan pertama yang claim).
+    Kalau channel sumber dipakai banyak plan, media hanya diberikan ke 1 plan secara bergiliran.
     """
     if db is None:
         return
@@ -2795,8 +2797,17 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
     if is_storage_post_ignored(message.chat.id, message.message_id):
         return
 
-    # Cari semua content plan yang source channel-nya match dengan chat ini
+    # Cek apakah media ini sudah pernah diklaim oleh plan manapun
+    global_source_key = f"cp_global:{message.chat.id}:{message.message_id}"
+    existing_claim = await db.content_plan_queue.find_one({"global_source_key": global_source_key})
+    if existing_claim:
+        # Media sudah diklaim oleh plan lain — skip
+        return
+
+    # Cari plan yang source channel-nya match — ambil yang antrian-nya paling sedikit (load balancing)
     plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
+    matching_plans: List[Dict[str, Any]] = []
+
     for plan in plans:
         source_channel = plan.get("source_channel") or {}
         source_chat_id = source_channel.get("chat_id")
@@ -2804,37 +2815,55 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
             continue
 
         # Cek apakah bot ini adalah bot TERDALAM (index 0) di chain plan tersebut
-        # Hanya bot terdalam yang boleh queue media dari channel sumber
         bot_chain = plan.get("bot_chain") or []
         if not bot_chain or bot_chain[0] != bot_object_id:
             continue
 
-        plan_id = str(plan["_id"])
-        source_key = f"cp:{plan_id}:{message.chat.id}:{message.message_id}"
-        doc = {
-            "source_key": source_key,
-            "plan_id": plan_id,
-            "plan_name": plan.get("name", ""),
-            "source_chat_id": int(message.chat.id),
-            "source_message_id": int(message.message_id),
-            "content_type": file_info["content_type"],
-            "file_id": file_info["file_id"],
-            "text": message.text if file_info["content_type"] == "text" else None,
-            "caption": message.caption,
-            "processed": False,
-            "created_at": now_utc(),
-        }
+        matching_plans.append(plan)
 
-        try:
-            result = await db.content_plan_queue.update_one(
-                {"source_key": source_key},
-                {"$setOnInsert": doc},
-                upsert=True,
-            )
-            if getattr(result, "upserted_id", None):
-                logger.debug("Content plan queued: plan=%s source=%s message_id=%s", plan_id, message.chat.id, message.message_id)
-        except DuplicateKeyError:
-            continue
+    if not matching_plans:
+        return
+
+    # Pilih plan dengan antrian paling sedikit (distribusi merata)
+    best_plan = None
+    min_queue = float("inf")
+    for plan in matching_plans:
+        plan_id = str(plan["_id"])
+        queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
+        if queue_count < min_queue:
+            min_queue = queue_count
+            best_plan = plan
+
+    if not best_plan:
+        return
+
+    plan_id = str(best_plan["_id"])
+    source_key = f"cp:{plan_id}:{message.chat.id}:{message.message_id}"
+    doc = {
+        "source_key": source_key,
+        "global_source_key": global_source_key,  # untuk anti-duplikat antar plan
+        "plan_id": plan_id,
+        "plan_name": best_plan.get("name", ""),
+        "source_chat_id": int(message.chat.id),
+        "source_message_id": int(message.message_id),
+        "content_type": file_info["content_type"],
+        "file_id": file_info["file_id"],
+        "text": message.text if file_info["content_type"] == "text" else None,
+        "caption": message.caption,
+        "processed": False,
+        "created_at": now_utc(),
+    }
+
+    try:
+        result = await db.content_plan_queue.update_one(
+            {"source_key": source_key},
+            {"$setOnInsert": doc},
+            upsert=True,
+        )
+        if getattr(result, "upserted_id", None):
+            logger.debug("Content plan queued (exclusive): plan=%s source=%s message_id=%s", plan_id, message.chat.id, message.message_id)
+    except DuplicateKeyError:
+        pass
 
 
 async def queue_auto_content_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
