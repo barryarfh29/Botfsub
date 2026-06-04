@@ -5777,6 +5777,167 @@ async def add_thumbnails_bulk(plan_id: str, payload: ThumbnailCaptionBulkRequest
     return {"message": f"{added} thumbnail+caption ditambahkan.", "added": added}
 
 
+@app.post("/api/content-plans/{plan_id}/thumbnails/import-captions")
+async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Import caption dari file .txt (1 baris = 1 caption).
+
+    Caption disimpan dengan file_id kosong. Nanti dipasangkan otomatis saat upload thumbnail,
+    atau bisa dipasangkan manual dari frontend.
+
+    Form field: file = file.txt
+    """
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid.")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan.")
+
+    form = await request.form()
+    file = form.get("file")
+    if not file:
+        raise HTTPException(status_code=400, detail="File .txt wajib diupload.")
+
+    content = await file.read()
+    if not content:
+        raise HTTPException(status_code=400, detail="File kosong.")
+
+    # Decode content
+    try:
+        text = content.decode("utf-8")
+    except UnicodeDecodeError:
+        try:
+            text = content.decode("latin-1")
+        except Exception:
+            raise HTTPException(status_code=400, detail="File tidak bisa dibaca. Gunakan encoding UTF-8.")
+
+    # Parse baris per baris
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        raise HTTPException(status_code=400, detail="File tidak berisi caption. Isi 1 caption per baris.")
+
+    added = 0
+    for caption in lines:
+        if len(caption) > 3000:
+            caption = caption[:3000]
+        doc = {
+            "plan_id": plan_id,
+            "caption": caption,
+            "file_id": "",  # Belum ada thumbnail, dipasangkan nanti
+            "used": False,
+            "used_at": None,
+            "created_at": now_utc(),
+        }
+        await db.content_thumbnails.insert_one(doc)
+        added += 1
+
+    return {"message": f"{added} caption diimport dari file.", "added": added, "total_lines": len(lines)}
+
+
+@app.post("/api/content-plans/{plan_id}/thumbnails/pair-photos")
+async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Pasangkan foto-foto dengan caption yang belum punya thumbnail (file_id kosong).
+
+    Form fields:
+    - files: multiple foto files (multipart)
+    - bot_id: (opsional) bot untuk upload
+
+    Foto dipasangkan berurutan dengan caption yang belum punya file_id.
+    Foto 1 → caption pertama yang file_id kosong
+    Foto 2 → caption kedua yang file_id kosong
+    dst.
+    """
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid.")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan.")
+
+    form = await request.form()
+    bot_id = str(form.get("bot_id") or "").strip()
+
+    # Kumpulkan semua file foto
+    files = []
+    for key in form:
+        if key.startswith("file"):
+            f = form[key]
+            if hasattr(f, "read"):
+                files.append(f)
+
+    if not files:
+        raise HTTPException(status_code=400, detail="Upload minimal 1 foto.")
+
+    # Ambil caption yang belum punya file_id
+    unpaired = await db.content_thumbnails.find(
+        {"plan_id": plan_id, "file_id": ""}
+    ).sort("created_at", 1).to_list(length=len(files))
+
+    if not unpaired:
+        raise HTTPException(status_code=400, detail="Tidak ada caption yang belum dipasangkan. Import caption (.txt) dulu.")
+
+    # Ambil bot untuk upload
+    if bot_id:
+        try:
+            bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
+        except Exception:
+            bot_doc = None
+    else:
+        bot_doc = await db.bots.find_one({"is_running": True})
+
+    if not bot_doc or not bot_doc.get("token"):
+        raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload.")
+
+    owner_id = int(bot_doc.get("owner_id") or 0)
+    if not owner_id:
+        raise HTTPException(status_code=400, detail="Bot belum punya owner_id.")
+
+    bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    paired = 0
+
+    try:
+        for i, (file, caption_doc) in enumerate(zip(files, unpaired)):
+            file_content = await file.read()
+            if not file_content:
+                continue
+
+            filename = str(getattr(file, "filename", f"thumb_{i}.jpg") or f"thumb_{i}.jpg")
+            photo_file = BufferedInputFile(file_content, filename=filename)
+
+            try:
+                msg = await bot.send_photo(
+                    chat_id=owner_id,
+                    photo=photo_file,
+                    caption="🖼 Thumbnail upload",
+                )
+                if msg.photo:
+                    file_id = msg.photo[-1].file_id
+                    await db.content_thumbnails.update_one(
+                        {"_id": caption_doc["_id"]},
+                        {"$set": {"file_id": file_id, "updated_at": now_utc()}},
+                    )
+                    paired += 1
+                with suppress(TelegramAPIError):
+                    await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
+            except TelegramAPIError as exc:
+                logger.warning("Pair photo upload failed: %s", exc)
+
+            await asyncio.sleep(0.3)  # Rate limit protection
+    finally:
+        with suppress(Exception):
+            await bot.session.close()
+
+    remaining_unpaired = await db.content_thumbnails.count_documents({"plan_id": plan_id, "file_id": ""})
+    return {
+        "message": f"{paired} foto dipasangkan dengan caption.",
+        "paired": paired,
+        "total_uploaded": len(files),
+        "remaining_unpaired": remaining_unpaired,
+    }
+
+
 @app.delete("/api/content-plans/{plan_id}/thumbnails/{thumb_id}")
 async def delete_thumbnail(plan_id: str, thumb_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
     """Hapus 1 thumbnail+caption pair."""
