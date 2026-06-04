@@ -5781,10 +5781,9 @@ async def add_thumbnails_bulk(plan_id: str, payload: ThumbnailCaptionBulkRequest
 async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
     """Import caption dari file .txt (1 baris = 1 caption).
 
-    Caption disimpan dengan file_id kosong. Nanti dipasangkan otomatis saat upload thumbnail,
-    atau bisa dipasangkan manual dari frontend.
-
-    Form field: file = file.txt
+    Form fields:
+    - file: file .txt
+    - mode: "append" (default, tambahkan) atau "replace" (hapus semua caption lama, ganti baru)
     """
     try:
         oid = ObjectId(plan_id)
@@ -5796,8 +5795,15 @@ async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(
 
     form = await request.form()
     file = form.get("file")
+    mode = str(form.get("mode") or "append").strip().lower()
     if not file:
         raise HTTPException(status_code=400, detail="File .txt wajib diupload.")
+
+    # Mode replace: hapus semua entry lama dulu
+    deleted_count = 0
+    if mode == "replace":
+        del_result = await db.content_thumbnails.delete_many({"plan_id": plan_id})
+        deleted_count = del_result.deleted_count
 
     content = await file.read()
     if not content:
@@ -5851,12 +5857,14 @@ async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(
 
     total = added + paired_with_existing
     msg = f"{total} caption diproses."
+    if mode == "replace":
+        msg = f"Mode replace: {deleted_count} data lama dihapus. " + msg
     if paired_with_existing:
         msg += f" {paired_with_existing} dipasangkan dengan foto yang sudah ada."
     if added:
         msg += f" {added} caption baru ditambahkan (belum ada foto)."
 
-    return {"message": msg, "added": added, "paired_with_existing": paired_with_existing, "total_lines": len(lines)}
+    return {"message": msg, "added": added, "paired_with_existing": paired_with_existing, "total_lines": len(lines), "deleted_old": deleted_count, "mode": mode}
 
 
 @app.post("/api/content-plans/{plan_id}/thumbnails/pair-photos")
@@ -5866,11 +5874,7 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
     Form fields:
     - files: multiple foto files (multipart)
     - bot_id: (opsional) bot untuk upload
-
-    Foto dipasangkan berurutan dengan caption yang belum punya file_id.
-    Foto 1 → caption pertama yang file_id kosong
-    Foto 2 → caption kedua yang file_id kosong
-    dst.
+    - mode: "append" (default) atau "replace" (hapus semua lama, upload baru)
     """
     try:
         oid = ObjectId(plan_id)
@@ -5882,6 +5886,11 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
 
     form = await request.form()
     bot_id = str(form.get("bot_id") or "").strip()
+    mode = str(form.get("mode") or "append").strip().lower()
+
+    # Mode replace: hapus semua entry lama
+    if mode == "replace":
+        await db.content_thumbnails.delete_many({"plan_id": plan_id})
 
     # Kumpulkan semua file foto
     files = []
@@ -5977,13 +5986,12 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
 
 @app.post("/api/content-plans/{plan_id}/thumbnails/pair-zip")
 async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Upload 1 file .zip berisi banyak foto. Extract dan pasangkan berurutan dengan caption yang belum punya thumbnail.
+    """Upload 1 file .zip berisi banyak foto. Extract dan pasangkan berurutan.
 
     Form fields:
     - file: file .zip (max 50MB)
     - bot_id: (opsional) bot untuk upload foto ke Telegram
-
-    Foto di dalam zip di-sort berdasarkan nama file (alphabetical) lalu dipasangkan berurutan.
+    - mode: "append" (default) atau "replace" (hapus semua lama, upload baru)
     """
     import zipfile
     import io
@@ -5999,6 +6007,11 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
     form = await request.form()
     file = form.get("file")
     bot_id = str(form.get("bot_id") or "").strip()
+    mode = str(form.get("mode") or "append").strip().lower()
+
+    # Mode replace: hapus semua entry lama
+    if mode == "replace":
+        await db.content_thumbnails.delete_many({"plan_id": plan_id})
 
     if not file:
         raise HTTPException(status_code=400, detail="File .zip wajib diupload.")
