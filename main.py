@@ -5869,12 +5869,14 @@ async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(
 
 @app.post("/api/content-plans/{plan_id}/thumbnails/pair-photos")
 async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Pasangkan foto-foto dengan caption yang belum punya thumbnail (file_id kosong).
+    """Upload foto dan pasangkan dengan caption. Proses di background agar tidak timeout.
 
     Form fields:
-    - files: multiple foto files (multipart)
-    - bot_id: (opsional) bot untuk upload
-    - mode: "append" (default) atau "replace" (hapus semua lama, upload baru)
+    - file0, file1, ...: multiple foto files
+    - bot_id: (opsional)
+    - mode: "append" (default) atau "replace"
+
+    Response langsung, proses di background. Poll GET .../thumbnails/upload-status untuk progress.
     """
     try:
         oid = ObjectId(plan_id)
@@ -5892,37 +5894,21 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
     if mode == "replace":
         await db.content_thumbnails.delete_many({"plan_id": plan_id})
 
-    # Kumpulkan semua file foto
-    files = []
+    # Kumpulkan semua file content (baca ke memory dulu sebelum background)
+    file_data_list: List[Dict[str, Any]] = []
     for key in form:
         if key.startswith("file"):
             f = form[key]
             if hasattr(f, "read"):
-                files.append(f)
+                content = await f.read()
+                if content:
+                    file_data_list.append({
+                        "content": content,
+                        "filename": str(getattr(f, "filename", f"thumb.jpg") or "thumb.jpg"),
+                    })
 
-    if not files:
+    if not file_data_list:
         raise HTTPException(status_code=400, detail="Upload minimal 1 foto.")
-
-    # Ambil caption yang belum punya file_id
-    unpaired = await db.content_thumbnails.find(
-        {"plan_id": plan_id, "file_id": ""}
-    ).sort("created_at", 1).to_list(length=len(files))
-
-    # Kalau tidak ada caption tanpa foto, buat entry baru (foto dulu, caption kosong)
-    if not unpaired:
-        unpaired = []
-        for i in range(len(files)):
-            doc = {
-                "plan_id": plan_id,
-                "caption": "",
-                "file_id": "",
-                "used": False,
-                "used_at": None,
-                "created_at": now_utc(),
-            }
-            result = await db.content_thumbnails.insert_one(doc)
-            doc["_id"] = result.inserted_id
-            unpaired.append(doc)
 
     # Ambil bot untuk upload
     if bot_id:
@@ -5935,63 +5921,86 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
 
     if not bot_doc or not bot_doc.get("token"):
         raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload.")
-
     owner_id = int(bot_doc.get("owner_id") or 0)
     if not owner_id:
         raise HTTPException(status_code=400, detail="Bot belum punya owner_id.")
 
-    bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    paired = 0
+    # Buat job tracking
+    job_id = str(ObjectId())
+    await db.thumbnail_upload_jobs.update_one(
+        {"_id": job_id},
+        {"$set": {
+            "plan_id": plan_id,
+            "status": "processing",
+            "total": len(file_data_list),
+            "processed": 0,
+            "paired": 0,
+            "failed": 0,
+            "started_at": now_utc(),
+        }},
+        upsert=True,
+    )
 
-    try:
-        for i, (file, caption_doc) in enumerate(zip(files, unpaired)):
-            file_content = await file.read()
-            if not file_content:
-                continue
+    # Background task
+    async def _process_photos():
+        bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        paired = 0
+        failed = 0
+        try:
+            # Ambil/buat entries untuk pasangkan
+            unpaired = await db.content_thumbnails.find(
+                {"plan_id": plan_id, "file_id": ""}
+            ).sort("created_at", 1).to_list(length=len(file_data_list))
 
-            filename = str(getattr(file, "filename", f"thumb_{i}.jpg") or f"thumb_{i}.jpg")
-            photo_file = BufferedInputFile(file_content, filename=filename)
+            if not unpaired:
+                unpaired = []
+                for i in range(len(file_data_list)):
+                    doc = {"plan_id": plan_id, "caption": "", "file_id": "", "used": False, "used_at": None, "created_at": now_utc()}
+                    res = await db.content_thumbnails.insert_one(doc)
+                    doc["_id"] = res.inserted_id
+                    unpaired.append(doc)
 
-            try:
-                msg = await bot.send_photo(
-                    chat_id=owner_id,
-                    photo=photo_file,
-                    caption="🖼 Thumbnail upload",
+            for i, (fdata, caption_doc) in enumerate(zip(file_data_list, unpaired)):
+                try:
+                    photo_file = BufferedInputFile(fdata["content"], filename=fdata["filename"])
+                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="🖼")
+                    if msg.photo:
+                        await db.content_thumbnails.update_one(
+                            {"_id": caption_doc["_id"]},
+                            {"$set": {"file_id": msg.photo[-1].file_id, "updated_at": now_utc()}},
+                        )
+                        paired += 1
+                    with suppress(TelegramAPIError):
+                        await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
+                except Exception as exc:
+                    failed += 1
+                    logger.warning("Photo upload failed %s: %s", i, exc)
+                # Update progress
+                await db.thumbnail_upload_jobs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"processed": i + 1, "paired": paired, "failed": failed}},
                 )
-                if msg.photo:
-                    file_id = msg.photo[-1].file_id
-                    await db.content_thumbnails.update_one(
-                        {"_id": caption_doc["_id"]},
-                        {"$set": {"file_id": file_id, "updated_at": now_utc()}},
-                    )
-                    paired += 1
-                with suppress(TelegramAPIError):
-                    await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
-            except TelegramAPIError as exc:
-                logger.warning("Pair photo upload failed: %s", exc)
+                await asyncio.sleep(0.3)
+        finally:
+            with suppress(Exception):
+                await bot.session.close()
+            await db.thumbnail_upload_jobs.update_one(
+                {"_id": job_id},
+                {"$set": {"status": "done", "paired": paired, "failed": failed, "processed": len(file_data_list), "finished_at": now_utc()}},
+            )
 
-            await asyncio.sleep(0.3)  # Rate limit protection
-    finally:
-        with suppress(Exception):
-            await bot.session.close()
-
-    remaining_unpaired = await db.content_thumbnails.count_documents({"plan_id": plan_id, "file_id": ""})
-    return {
-        "message": f"{paired} foto dipasangkan dengan caption.",
-        "paired": paired,
-        "total_uploaded": len(files),
-        "remaining_unpaired": remaining_unpaired,
-    }
+    asyncio.create_task(_process_photos())
+    return {"message": "Upload dimulai di background.", "job_id": job_id, "total": len(file_data_list)}
 
 
 @app.post("/api/content-plans/{plan_id}/thumbnails/pair-zip")
 async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Upload 1 file .zip berisi banyak foto. Extract dan pasangkan berurutan.
+    """Upload .zip berisi foto. Proses di background agar tidak timeout.
 
     Form fields:
     - file: file .zip (max 50MB)
-    - bot_id: (opsional) bot untuk upload foto ke Telegram
-    - mode: "append" (default) atau "replace" (hapus semua lama, upload baru)
+    - bot_id: (opsional)
+    - mode: "append" (default) atau "replace"
     """
     import zipfile
     import io
@@ -6009,7 +6018,6 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
     bot_id = str(form.get("bot_id") or "").strip()
     mode = str(form.get("mode") or "append").strip().lower()
 
-    # Mode replace: hapus semua entry lama
     if mode == "replace":
         await db.content_thumbnails.delete_many({"plan_id": plan_id})
 
@@ -6022,14 +6030,12 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
     if len(file_content) > 50 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="File terlalu besar (max 50MB).")
 
-    # Extract zip
     try:
         zip_buffer = io.BytesIO(file_content)
         zf = zipfile.ZipFile(zip_buffer, "r")
     except zipfile.BadZipFile:
         raise HTTPException(status_code=400, detail="File bukan .zip yang valid.")
 
-    # Filter hanya file gambar, sort alphabetical
     image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
     image_files = sorted([
         name for name in zf.namelist()
@@ -6038,30 +6044,23 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
     ])
 
     if not image_files:
-        raise HTTPException(status_code=400, detail="Tidak ada file gambar di dalam zip. Support: jpg, jpeg, png, webp, bmp.")
+        raise HTTPException(status_code=400, detail="Tidak ada file gambar di dalam zip.")
 
-    # Ambil caption yang belum punya file_id
-    unpaired = await db.content_thumbnails.find(
-        {"plan_id": plan_id, "file_id": ""}
-    ).sort("created_at", 1).to_list(length=len(image_files))
+    # Baca semua image data ke memory
+    images_data: List[Dict[str, Any]] = []
+    for img_name in image_files:
+        try:
+            data = zf.read(img_name)
+            if data and len(data) >= 100:
+                images_data.append({"content": data, "filename": img_name.split("/")[-1] or "thumb.jpg"})
+        except Exception:
+            continue
+    zf.close()
 
-    # Kalau tidak ada caption tanpa foto, buat entry baru (foto dulu, caption kosong)
-    if not unpaired:
-        unpaired = []
-        for i in range(len(image_files)):
-            doc = {
-                "plan_id": plan_id,
-                "caption": "",
-                "file_id": "",
-                "used": False,
-                "used_at": None,
-                "created_at": now_utc(),
-            }
-            result_ins = await db.content_thumbnails.insert_one(doc)
-            doc["_id"] = result_ins.inserted_id
-            unpaired.append(doc)
+    if not images_data:
+        raise HTTPException(status_code=400, detail="Tidak ada gambar valid di dalam zip.")
 
-    # Ambil bot untuk upload
+    # Ambil bot
     if bot_id:
         try:
             bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
@@ -6072,55 +6071,91 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
 
     if not bot_doc or not bot_doc.get("token"):
         raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload.")
-
     owner_id = int(bot_doc.get("owner_id") or 0)
     if not owner_id:
         raise HTTPException(status_code=400, detail="Bot belum punya owner_id.")
 
-    bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
-    paired = 0
+    # Buat job tracking
+    job_id = str(ObjectId())
+    await db.thumbnail_upload_jobs.update_one(
+        {"_id": job_id},
+        {"$set": {
+            "plan_id": plan_id,
+            "status": "processing",
+            "total": len(images_data),
+            "processed": 0,
+            "paired": 0,
+            "failed": 0,
+            "started_at": now_utc(),
+        }},
+        upsert=True,
+    )
 
-    try:
-        for i, (img_name, caption_doc) in enumerate(zip(image_files, unpaired)):
-            try:
-                img_data = zf.read(img_name)
-                if not img_data or len(img_data) < 100:
-                    continue
+    # Background task
+    async def _process_zip():
+        bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        paired = 0
+        failed = 0
+        try:
+            unpaired = await db.content_thumbnails.find(
+                {"plan_id": plan_id, "file_id": ""}
+            ).sort("created_at", 1).to_list(length=len(images_data))
 
-                filename = img_name.split("/")[-1] or f"thumb_{i}.jpg"
-                photo_file = BufferedInputFile(img_data, filename=filename)
+            if not unpaired:
+                unpaired = []
+                for i in range(len(images_data)):
+                    doc = {"plan_id": plan_id, "caption": "", "file_id": "", "used": False, "used_at": None, "created_at": now_utc()}
+                    res = await db.content_thumbnails.insert_one(doc)
+                    doc["_id"] = res.inserted_id
+                    unpaired.append(doc)
 
-                msg = await bot.send_photo(
-                    chat_id=owner_id,
-                    photo=photo_file,
-                    caption="🖼 Thumbnail upload (zip)",
+            for i, (img, caption_doc) in enumerate(zip(images_data, unpaired)):
+                try:
+                    photo_file = BufferedInputFile(img["content"], filename=img["filename"])
+                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="🖼")
+                    if msg.photo:
+                        await db.content_thumbnails.update_one(
+                            {"_id": caption_doc["_id"]},
+                            {"$set": {"file_id": msg.photo[-1].file_id, "updated_at": now_utc()}},
+                        )
+                        paired += 1
+                    with suppress(TelegramAPIError):
+                        await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
+                except Exception as exc:
+                    failed += 1
+                    logger.warning("Zip upload failed %s: %s", img["filename"], exc)
+                await db.thumbnail_upload_jobs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"processed": i + 1, "paired": paired, "failed": failed}},
                 )
-                if msg.photo:
-                    file_id = msg.photo[-1].file_id
-                    await db.content_thumbnails.update_one(
-                        {"_id": caption_doc["_id"]},
-                        {"$set": {"file_id": file_id, "updated_at": now_utc()}},
-                    )
-                    paired += 1
-                with suppress(TelegramAPIError):
-                    await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
-            except TelegramAPIError as exc:
-                logger.warning("Zip pair upload failed for %s: %s", img_name, exc)
-            except Exception as exc:
-                logger.warning("Zip extract error for %s: %s", img_name, exc)
+                await asyncio.sleep(0.3)
+        finally:
+            with suppress(Exception):
+                await bot.session.close()
+            await db.thumbnail_upload_jobs.update_one(
+                {"_id": job_id},
+                {"$set": {"status": "done", "paired": paired, "failed": failed, "processed": len(images_data), "finished_at": now_utc()}},
+            )
 
-            await asyncio.sleep(0.3)
-    finally:
-        with suppress(Exception):
-            await bot.session.close()
-        zf.close()
+    asyncio.create_task(_process_zip())
+    return {"message": "Upload zip dimulai di background.", "job_id": job_id, "total": len(images_data)}
 
-    remaining_unpaired = await db.content_thumbnails.count_documents({"plan_id": plan_id, "file_id": ""})
+
+@app.get("/api/content-plans/{plan_id}/thumbnails/upload-status/{job_id}")
+async def get_upload_status(plan_id: str, job_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Cek progress upload thumbnail background job."""
+    doc = await db.thumbnail_upload_jobs.find_one({"_id": job_id, "plan_id": plan_id})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Job tidak ditemukan.")
     return {
-        "message": f"{paired} foto dari zip dipasangkan dengan caption.",
-        "paired": paired,
-        "total_images_in_zip": len(image_files),
-        "remaining_unpaired": remaining_unpaired,
+        "job_id": job_id,
+        "status": doc.get("status", "unknown"),
+        "total": doc.get("total", 0),
+        "processed": doc.get("processed", 0),
+        "paired": doc.get("paired", 0),
+        "failed": doc.get("failed", 0),
+        "started_at": doc.get("started_at"),
+        "finished_at": doc.get("finished_at"),
     }
 
 
