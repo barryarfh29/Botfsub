@@ -5946,17 +5946,26 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
     if not file_data_list:
         raise HTTPException(status_code=400, detail="Upload minimal 1 foto.")
 
-    # Ambil bot untuk upload
+    # Ambil bot TERLUAR dari plan ini (yang akan post ke distribusi)
+    # file_id harus dari bot yang sama dengan yang nanti kirim ke channel distribusi
+    plan_bot_chain = plan.get("bot_chain") or []
+    outer_bot_oid = plan_bot_chain[-1] if plan_bot_chain else None
+
     if bot_id:
         try:
             bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
         except Exception:
             bot_doc = None
+    elif outer_bot_oid:
+        try:
+            bot_doc = await db.bots.find_one({"_id": ObjectId(outer_bot_oid), "is_running": True})
+        except Exception:
+            bot_doc = await db.bots.find_one({"is_running": True})
     else:
         bot_doc = await db.bots.find_one({"is_running": True})
 
     if not bot_doc or not bot_doc.get("token"):
-        raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload.")
+        raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload. Pastikan bot terluar di chain sudah running.")
     owner_id = int(bot_doc.get("owner_id") or 0)
     if not owner_id:
         raise HTTPException(status_code=400, detail="Bot belum punya owner_id.")
@@ -6096,12 +6105,20 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
     if not images_data:
         raise HTTPException(status_code=400, detail="Tidak ada gambar valid di dalam zip.")
 
-    # Ambil bot
+    # Ambil bot TERLUAR dari plan ini (file_id harus dari bot yang sama yang post ke distribusi)
+    plan_bot_chain = plan.get("bot_chain") or []
+    outer_bot_oid = plan_bot_chain[-1] if plan_bot_chain else None
+
     if bot_id:
         try:
             bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
         except Exception:
             bot_doc = None
+    elif outer_bot_oid:
+        try:
+            bot_doc = await db.bots.find_one({"_id": ObjectId(outer_bot_oid), "is_running": True})
+        except Exception:
+            bot_doc = await db.bots.find_one({"is_running": True})
     else:
         bot_doc = await db.bots.find_one({"is_running": True})
 
