@@ -5938,6 +5938,129 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
     }
 
 
+@app.post("/api/content-plans/{plan_id}/thumbnails/pair-zip")
+async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Upload 1 file .zip berisi banyak foto. Extract dan pasangkan berurutan dengan caption yang belum punya thumbnail.
+
+    Form fields:
+    - file: file .zip (max 50MB)
+    - bot_id: (opsional) bot untuk upload foto ke Telegram
+
+    Foto di dalam zip di-sort berdasarkan nama file (alphabetical) lalu dipasangkan berurutan.
+    """
+    import zipfile
+    import io
+
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid.")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Content plan tidak ditemukan.")
+
+    form = await request.form()
+    file = form.get("file")
+    bot_id = str(form.get("bot_id") or "").strip()
+
+    if not file:
+        raise HTTPException(status_code=400, detail="File .zip wajib diupload.")
+
+    file_content = await file.read()
+    if not file_content:
+        raise HTTPException(status_code=400, detail="File kosong.")
+    if len(file_content) > 50 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="File terlalu besar (max 50MB).")
+
+    # Extract zip
+    try:
+        zip_buffer = io.BytesIO(file_content)
+        zf = zipfile.ZipFile(zip_buffer, "r")
+    except zipfile.BadZipFile:
+        raise HTTPException(status_code=400, detail="File bukan .zip yang valid.")
+
+    # Filter hanya file gambar, sort alphabetical
+    image_extensions = {".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+    image_files = sorted([
+        name for name in zf.namelist()
+        if not name.startswith("__MACOSX") and not name.startswith(".")
+        and any(name.lower().endswith(ext) for ext in image_extensions)
+    ])
+
+    if not image_files:
+        raise HTTPException(status_code=400, detail="Tidak ada file gambar di dalam zip. Support: jpg, jpeg, png, webp, bmp.")
+
+    # Ambil caption yang belum punya file_id
+    unpaired = await db.content_thumbnails.find(
+        {"plan_id": plan_id, "file_id": ""}
+    ).sort("created_at", 1).to_list(length=len(image_files))
+
+    if not unpaired:
+        raise HTTPException(status_code=400, detail="Tidak ada caption yang belum dipasangkan. Import caption (.txt) dulu.")
+
+    # Ambil bot untuk upload
+    if bot_id:
+        try:
+            bot_doc = await db.bots.find_one({"_id": ObjectId(bot_id), "is_running": True})
+        except Exception:
+            bot_doc = None
+    else:
+        bot_doc = await db.bots.find_one({"is_running": True})
+
+    if not bot_doc or not bot_doc.get("token"):
+        raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload.")
+
+    owner_id = int(bot_doc.get("owner_id") or 0)
+    if not owner_id:
+        raise HTTPException(status_code=400, detail="Bot belum punya owner_id.")
+
+    bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    paired = 0
+
+    try:
+        for i, (img_name, caption_doc) in enumerate(zip(image_files, unpaired)):
+            try:
+                img_data = zf.read(img_name)
+                if not img_data or len(img_data) < 100:
+                    continue
+
+                filename = img_name.split("/")[-1] or f"thumb_{i}.jpg"
+                photo_file = BufferedInputFile(img_data, filename=filename)
+
+                msg = await bot.send_photo(
+                    chat_id=owner_id,
+                    photo=photo_file,
+                    caption="🖼 Thumbnail upload (zip)",
+                )
+                if msg.photo:
+                    file_id = msg.photo[-1].file_id
+                    await db.content_thumbnails.update_one(
+                        {"_id": caption_doc["_id"]},
+                        {"$set": {"file_id": file_id, "updated_at": now_utc()}},
+                    )
+                    paired += 1
+                with suppress(TelegramAPIError):
+                    await bot.delete_message(chat_id=owner_id, message_id=msg.message_id)
+            except TelegramAPIError as exc:
+                logger.warning("Zip pair upload failed for %s: %s", img_name, exc)
+            except Exception as exc:
+                logger.warning("Zip extract error for %s: %s", img_name, exc)
+
+            await asyncio.sleep(0.3)
+    finally:
+        with suppress(Exception):
+            await bot.session.close()
+        zf.close()
+
+    remaining_unpaired = await db.content_thumbnails.count_documents({"plan_id": plan_id, "file_id": ""})
+    return {
+        "message": f"{paired} foto dari zip dipasangkan dengan caption.",
+        "paired": paired,
+        "total_images_in_zip": len(image_files),
+        "remaining_unpaired": remaining_unpaired,
+    }
+
+
 @app.delete("/api/content-plans/{plan_id}/thumbnails/{thumb_id}")
 async def delete_thumbnail(plan_id: str, thumb_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
     """Hapus 1 thumbnail+caption pair."""
