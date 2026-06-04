@@ -3465,8 +3465,15 @@ async def _content_plan_scheduler():
             plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
             for plan in plans:
                 plan_id = str(plan["_id"])
-                target_hour = int(plan.get("schedule_hour") or runtime_int("auto_content_hour"))
-                target_minute = int(plan.get("schedule_minute") or runtime_int("auto_content_minute"))
+                target_hour = plan.get("schedule_hour")
+                target_minute = plan.get("schedule_minute")
+                # Fallback ke global setting hanya kalau field benar-benar None
+                if target_hour is None:
+                    target_hour = runtime_int("auto_content_hour")
+                if target_minute is None:
+                    target_minute = runtime_int("auto_content_minute")
+                target_hour = int(target_hour)
+                target_minute = int(target_minute)
 
                 if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
                     flag_id = f"cp_{plan_id}_{today}"
