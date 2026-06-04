@@ -5817,22 +5817,46 @@ async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(
     if not lines:
         raise HTTPException(status_code=400, detail="File tidak berisi caption. Isi 1 caption per baris.")
 
+    # Cek apakah ada entry yang sudah punya foto tapi caption kosong
+    empty_caption_entries = await db.content_thumbnails.find(
+        {"plan_id": plan_id, "caption": "", "file_id": {"$ne": ""}}
+    ).sort("created_at", 1).to_list(length=len(lines))
+
     added = 0
-    for caption in lines:
+    paired_with_existing = 0
+
+    for i, caption in enumerate(lines):
         if len(caption) > 3000:
             caption = caption[:3000]
-        doc = {
-            "plan_id": plan_id,
-            "caption": caption,
-            "file_id": "",  # Belum ada thumbnail, dipasangkan nanti
-            "used": False,
-            "used_at": None,
-            "created_at": now_utc(),
-        }
-        await db.content_thumbnails.insert_one(doc)
-        added += 1
 
-    return {"message": f"{added} caption diimport dari file.", "added": added, "total_lines": len(lines)}
+        if i < len(empty_caption_entries):
+            # Pasangkan dengan entry yang sudah punya foto tapi caption kosong
+            await db.content_thumbnails.update_one(
+                {"_id": empty_caption_entries[i]["_id"]},
+                {"$set": {"caption": caption, "updated_at": now_utc()}},
+            )
+            paired_with_existing += 1
+        else:
+            # Buat entry baru (caption saja, foto kosong)
+            doc = {
+                "plan_id": plan_id,
+                "caption": caption,
+                "file_id": "",
+                "used": False,
+                "used_at": None,
+                "created_at": now_utc(),
+            }
+            await db.content_thumbnails.insert_one(doc)
+            added += 1
+
+    total = added + paired_with_existing
+    msg = f"{total} caption diproses."
+    if paired_with_existing:
+        msg += f" {paired_with_existing} dipasangkan dengan foto yang sudah ada."
+    if added:
+        msg += f" {added} caption baru ditambahkan (belum ada foto)."
+
+    return {"message": msg, "added": added, "paired_with_existing": paired_with_existing, "total_lines": len(lines)}
 
 
 @app.post("/api/content-plans/{plan_id}/thumbnails/pair-photos")
@@ -5875,8 +5899,21 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
         {"plan_id": plan_id, "file_id": ""}
     ).sort("created_at", 1).to_list(length=len(files))
 
+    # Kalau tidak ada caption tanpa foto, buat entry baru (foto dulu, caption kosong)
     if not unpaired:
-        raise HTTPException(status_code=400, detail="Tidak ada caption yang belum dipasangkan. Import caption (.txt) dulu.")
+        unpaired = []
+        for i in range(len(files)):
+            doc = {
+                "plan_id": plan_id,
+                "caption": "",
+                "file_id": "",
+                "used": False,
+                "used_at": None,
+                "created_at": now_utc(),
+            }
+            result = await db.content_thumbnails.insert_one(doc)
+            doc["_id"] = result.inserted_id
+            unpaired.append(doc)
 
     # Ambil bot untuk upload
     if bot_id:
@@ -5995,8 +6032,21 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
         {"plan_id": plan_id, "file_id": ""}
     ).sort("created_at", 1).to_list(length=len(image_files))
 
+    # Kalau tidak ada caption tanpa foto, buat entry baru (foto dulu, caption kosong)
     if not unpaired:
-        raise HTTPException(status_code=400, detail="Tidak ada caption yang belum dipasangkan. Import caption (.txt) dulu.")
+        unpaired = []
+        for i in range(len(image_files)):
+            doc = {
+                "plan_id": plan_id,
+                "caption": "",
+                "file_id": "",
+                "used": False,
+                "used_at": None,
+                "created_at": now_utc(),
+            }
+            result_ins = await db.content_thumbnails.insert_one(doc)
+            doc["_id"] = result_ins.inserted_id
+            unpaired.append(doc)
 
     # Ambil bot untuk upload
     if bot_id:
