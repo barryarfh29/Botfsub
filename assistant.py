@@ -160,6 +160,10 @@ def slot_already_passed(hour_start: int, hour_end: int) -> bool:
 class BarterChecker:
     """Userbot checker — handle semua: detect list, join, scan, kirim laporan."""
 
+    MAX_JOINED_CACHE = 200
+    MAX_CHANNEL_ERRORS = 500
+    BLACKLIST_THRESHOLD = 3
+
     def __init__(self, api_id: int, api_hash: str, db):
         self.api_id = api_id
         self.api_hash = api_hash
@@ -176,9 +180,11 @@ class BarterChecker:
         self._extra_clients: List[TelegramClient] = []
         self._flooded_until: Dict[int, float] = {}  # client_index -> timestamp flood habis
         # Blacklist: channel yang error berkali-kali, skip di cek berikutnya
-        # key = cache_key (invite_hash/username), value = error count
         self._channel_errors: Dict[str, int] = {}
-        BLACKLIST_THRESHOLD = 3  # skip setelah 3x error berturut-turut
+        # Notifikasi flags (reset harian)
+        self._deleted_notified: set = set()
+        self._low_view_notified: set = set()
+        self._last_flood_notif: float = 0
         # Batch: kumpulkan list yang masuk dalam 30 detik sebelum proses
         self._pending_lists: Dict[int, List[Dict[str, Any]]] = {}  # chat_id -> list of pending items
         self._batch_tasks: Dict[int, asyncio.Task] = {}  # chat_id -> batch timer task
@@ -226,7 +232,9 @@ class BarterChecker:
                     self._extra_clients.append(client)
                 else:
                     await client.disconnect()
-            except Exception:
+                    logger.warning("Extra account %s session expired.", doc.get("phone", "?"))
+            except Exception as exc:
+                logger.warning("Failed to init extra account %s: %s", doc.get("phone", "?"), exc)
                 continue
         if self._extra_clients:
             logger.info("Loaded %d extra accounts for rotation.", len(self._extra_clients))
@@ -241,10 +249,8 @@ class BarterChecker:
         # Fallback ke main client kalau tidak ada extra
         if self.client and self._flooded_until.get(0, 0) <= now_ts:
             return self.client
-        # Semua flood — return extra pertama atau main
-        if self._extra_clients:
-            return self._extra_clients[0]
-        return self.client
+        # Semua flood — return None (jangan return flooded client)
+        return None
 
     def _get_worker_client(self) -> Optional[TelegramClient]:
         """Get client khusus untuk join/scan channel (hindari pakai main client).
@@ -254,10 +260,11 @@ class BarterChecker:
         for i, client in enumerate(self._extra_clients, start=1):
             if self._flooded_until.get(i, 0) <= now_ts:
                 return client
-        # Tidak ada extra yang available — fallback ke main
+        # Tidak ada extra yang available — fallback ke main (hanya kalau tidak flood)
         if self.client and self._flooded_until.get(0, 0) <= now_ts:
             return self.client
-        return self._extra_clients[0] if self._extra_clients else self.client
+        # Semua flood — return None
+        return None
 
     def _mark_flooded(self, client: TelegramClient, seconds: int):
         """Tandai client sebagai flooded."""
@@ -269,6 +276,32 @@ class BarterChecker:
                 if c is client:
                     self._flooded_until[i] = now_ts + seconds
                     break
+
+    def _cleanup_caches(self):
+        """Bersihkan cache yang sudah terlalu besar atau expired."""
+        # Evict joined channels kalau terlalu banyak
+        if len(self._joined_channels) > self.MAX_JOINED_CACHE:
+            keys = list(self._joined_channels.keys())[:len(self._joined_channels) - self.MAX_JOINED_CACHE]
+            for k in keys:
+                self._joined_channels.pop(k, None)
+        # Evict channel errors
+        if len(self._channel_errors) > self.MAX_CHANNEL_ERRORS:
+            self._channel_errors.clear()
+        # Evict expired flood entries
+        now_ts = time.time()
+        expired = [k for k, v in self._flooded_until.items() if v <= now_ts]
+        for k in expired:
+            del self._flooded_until[k]
+        # Reset notification flags harian (cek apakah sudah ganti hari)
+        today = now_wib().strftime("%Y-%m-%d")
+        if not hasattr(self, "_last_cleanup_date"):
+            self._last_cleanup_date = today
+        if self._last_cleanup_date != today:
+            self._deleted_notified.clear()
+            self._low_view_notified.clear()
+            if hasattr(self, "_scan_retries"):
+                self._scan_retries.clear()
+            self._last_cleanup_date = today
 
     async def is_logged_in(self) -> bool:
         # Kalau listener aktif, pasti sudah login
@@ -438,7 +471,7 @@ class BarterChecker:
                 return {"ok": True, "entity": entity}
 
         # Blacklist: skip channel yang error berkali-kali
-        if cache_key and self._channel_errors.get(cache_key, 0) >= 3:
+        if cache_key and self._channel_errors.get(cache_key, 0) >= self.BLACKLIST_THRESHOLD:
             return {"ok": False, "error": "Blacklisted (error 3x+)"}
 
         # Pilih worker client (extra dulu, main hanya fallback)
@@ -538,17 +571,34 @@ class BarterChecker:
         return None
 
     async def _handle_flood_join(self, flooded_client: TelegramClient,
-                                  slot: Dict[str, Any], exc: FloodWaitError) -> Dict[str, Any]:
+                                  slot: Dict[str, Any], exc: FloodWaitError,
+                                  _depth: int = 0) -> Dict[str, Any]:
         """Handle flood: rotate ke akun lain, atau tunggu kalau di bawah threshold."""
         seconds = exc.seconds
         self._mark_flooded(flooded_client, seconds)
 
+        # Cegah infinite recursion
+        if _depth >= 3:
+            await self._notify_flood_to_groups(seconds)
+            return {"ok": False, "error": f"Flood wait {seconds}s (semua akun)"}
+
         # Coba rotate ke akun lain yang tidak flood
         alt_client = self._get_available_client()
         if alt_client and alt_client is not flooded_client:
-            logger.info("Flood %ds on account, rotating to another account...", seconds)
-            await asyncio.sleep(2)
-            return await self.join_channel(alt_client, slot)
+            # Pastikan alt_client memang tidak flood
+            now_ts = time.time()
+            is_alt_flooded = False
+            if alt_client is self.client:
+                is_alt_flooded = self._flooded_until.get(0, 0) > now_ts
+            else:
+                for i, c in enumerate(self._extra_clients, start=1):
+                    if c is alt_client:
+                        is_alt_flooded = self._flooded_until.get(i, 0) > now_ts
+                        break
+            if not is_alt_flooded:
+                logger.info("Flood %ds on account, rotating to another account...", seconds)
+                await asyncio.sleep(2)
+                return await self.join_channel(alt_client, slot)
 
         # Tidak ada akun lain — tunggu kalau di bawah threshold
         if seconds <= FLOOD_WAIT_THRESHOLD:
@@ -685,9 +735,12 @@ class BarterChecker:
                 del self._joined_channels[cache_key]
             err_msg = str(exc)[:50]
             if "invalid channel" in err_msg.lower():
-                # Coba force join lalu scan ulang (1x retry)
-                if not slot.get("_retry_scan"):
-                    slot["_retry_scan"] = True
+                # Coba force join lalu scan ulang (1x retry) — pakai flag lokal
+                retry_key = f"_retry_{cache_key}"
+                if not getattr(self, "_scan_retries", None):
+                    self._scan_retries = set()
+                if retry_key not in self._scan_retries:
+                    self._scan_retries.add(retry_key)
                     try:
                         if invite_hash:
                             await client(ImportChatInviteRequest(invite_hash))
@@ -768,8 +821,8 @@ class BarterChecker:
                         })
                     await asyncio.sleep(JOIN_DELAY_SECONDS)
                 results.append(section_result)
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception("Error in check_barter_list: %s", exc)
         return results
 
     def format_report(self, results: List[Dict[str, Any]], mode: str = "realtime") -> str:
@@ -900,15 +953,17 @@ class BarterChecker:
         """Tunggu 30 detik. Kalau tidak ada list baru, proses semua pending lists."""
         try:
             await asyncio.sleep(30)
-            # Ambil semua pending lists untuk chat ini
+            # Ambil semua pending lists untuk chat ini (atomic pop)
             items = self._pending_lists.pop(chat_id, [])
             self._batch_tasks.pop(chat_id, None)
             if not items:
                 return
-            # Proses semua list secara berurutan, kirim semua detail setelah selesai
-            asyncio.create_task(self._process_batch(chat_id, items))
+            # Proses semua list secara berurutan
+            await self._process_batch(chat_id, items)
         except asyncio.CancelledError:
             pass  # Timer di-cancel karena ada list baru masuk
+        except Exception as exc:
+            logger.exception("Batch timer error for group %s: %s", chat_id, exc)
 
     async def _process_batch(self, chat_id: int, items: List[Dict[str, Any]]):
         """Proses batch: cek list satu per satu dengan live-edit, kirim detail berurutan."""
@@ -1265,6 +1320,7 @@ class BarterChecker:
 
     async def run_periodic_recheck(self):
         """Recheck slot dan detect perubahan: konten dihapus, view rendah."""
+        self._cleanup_caches()  # Bersihkan cache expired
         today = now_wib().strftime("%Y-%m-%d")
         lists = await self.db.barter_lists.find({
             "date": today,
