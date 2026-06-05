@@ -3443,10 +3443,36 @@ async def run_content_plan_job(
                     # Pakai thumbnail+caption dari pool
                     post_title = str(thumb_pair.get("caption") or title)
                     thumb_file_id = thumb_pair.get("file_id")
+                    # Cek sisa stok — alert kalau hampir habis
+                    if index == 1:
+                        remaining = await db.content_thumbnails.count_documents({"plan_id": plan_id, "used": False, "file_id": {"$ne": ""}})
+                        if remaining <= 5 and remaining > 0:
+                            owner_id_notify = int(outer_bot_doc.get("owner_id") or 0)
+                            if owner_id_notify:
+                                with suppress(TelegramAPIError):
+                                    await outer_bot.send_message(
+                                        owner_id_notify,
+                                        f"📉 <b>Thumbnail hampir habis!</b>\n\n"
+                                        f"Plan: <b>{plan.get('name', '')}</b>\n"
+                                        f"Sisa: <b>{remaining}</b> thumbnail tersedia.\n"
+                                        f"Upload lagi di panel sebelum habis.",
+                                    )
                 else:
-                    # Fallback: pakai caption dari media asli, tanpa thumbnail
+                    # Pool habis — fallback ke caption dari media asli, tanpa thumbnail
                     post_title = title
                     thumb_file_id = None
+                    # Kirim notifikasi ke owner bahwa pool habis
+                    if index == 1:  # Hanya kirim 1x per job, bukan per item
+                        owner_id_notify = int(outer_bot_doc.get("owner_id") or 0)
+                        if owner_id_notify:
+                            with suppress(TelegramAPIError):
+                                await outer_bot.send_message(
+                                    owner_id_notify,
+                                    f"⚠️ <b>Pool thumbnail habis!</b>\n\n"
+                                    f"Plan: <b>{plan.get('name', '')}</b>\n"
+                                    f"Upload thumbnail+caption baru di panel website.\n\n"
+                                    f"Konten tetap dipost tanpa thumbnail (teks saja).",
+                                )
 
                 # Render caption untuk post distribusi
                 rendered_caption = caption_template
@@ -4116,12 +4142,18 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
 
             plan_lines = []
             for p in plans:
-                q = await db.content_plan_queue.count_documents({"plan_id": str(p["_id"]), "processed": False})
+                pid = str(p["_id"])
+                q = await db.content_plan_queue.count_documents({"plan_id": pid, "processed": False})
                 chain_len = len(p.get("bot_chain") or [])
+                thumb_total = await db.content_thumbnails.count_documents({"plan_id": pid})
+                thumb_available = await db.content_thumbnails.count_documents({"plan_id": pid, "used": False, "file_id": {"$ne": ""}})
+                thumb_warning = " ⚠️ HABIS" if thumb_total > 0 and thumb_available == 0 else ""
                 plan_lines.append(
-                    f"• <b>{p.get('name', '')}</b> — {q} antrian | {chain_len} bot chain"
+                    f"• <b>{p.get('name', '')}</b>\n"
+                    f"  📦 Antrian: {q} media | 🔗 {chain_len} bot chain\n"
+                    f"  🖼 Thumbnail: {thumb_available}/{thumb_total} tersedia{thumb_warning}"
                 )
-            plan_list = "\n".join(plan_lines)
+            plan_list = "\n\n".join(plan_lines)
             await message.answer(
                 f"📋 <b>Content Plan Tersedia:</b>\n\n{plan_list}\n\n"
                 f"Format: <code>/buatkonten [jumlah] [plan1] [plan2] ...</code>\n"
