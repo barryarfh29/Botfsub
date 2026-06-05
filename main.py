@@ -2993,6 +2993,18 @@ async def run_auto_content_job(
     items = await cursor.to_list(length=batch_limit)
 
     if not items:
+        # Notifikasi owner kalau stok habis (hanya untuk scheduled trigger)
+        if trigger == "scheduled":
+            owner_id = bot_doc.get("owner_id") or await get_default_owner_id()
+            if owner_id:
+                with suppress(Exception):
+                    await bot.send_message(
+                        int(owner_id),
+                        f"⚠️ <b>Stok konten habis</b>\n\n"
+                        f"Bot @{bot_username} tidak ada konten baru di antrian hari ini.\n"
+                        f"Tambahkan media ke source channel agar auto-post bisa jalan besok.",
+                        parse_mode="html",
+                    )
         return {"ok": True, "message": "Tidak ada konten baru di antrian.", "total_processed": 0, "total_posted": 0, "total_failed": 0}
 
     # Buat job record
