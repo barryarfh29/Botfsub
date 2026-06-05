@@ -3566,9 +3566,8 @@ async def run_content_plan_job(
     )
 
     summary = (
-        f"✅ <b>Content Plan Selesai</b> — {plan.get('name', '')}\n\n"
-        f"Total: <b>{total}</b> | Berhasil: <b>{posted}</b> | Gagal: <b>{failed}</b>\n"
-        f"Chain: <b>{len(bot_chain)} bot</b> | Trigger: <b>{trigger}</b>"
+        f"✅ <b>Buat Konten Selesai</b> — {plan.get('name', '')}\n\n"
+        f"Total: <b>{total}</b> | Berhasil: <b>{posted}</b> | Gagal: <b>{failed}</b>"
     )
     logger.debug("Content plan job done: plan=%s trigger=%s total=%s posted=%s failed=%s", plan_id, trigger, total, posted, failed)
     return {"ok": True, "message": summary, "total_processed": posted + failed, "total_posted": posted, "total_failed": failed, "last_error": last_error}
@@ -4144,10 +4143,10 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             plans = await db.content_plans.find({"enabled": True}).to_list(length=50)
             if not plans:
                 await message.answer(
-                    "ℹ️ Belum ada Content Plan yang aktif.\n\n"
-                    "Buat plan di panel website terlebih dahulu.\n\n"
+                    "ℹ️ Belum ada Folder Konten yang aktif.\n\n"
+                    "Buat folder di panel website terlebih dahulu.\n\n"
                     "Format command:\n"
-                    "<code>/buatkonten [jumlah] [nama_plan]</code>\n"
+                    "<code>/buatkonten [jumlah] [nama_folder]</code>\n"
                     "Contoh: <code>/buatkonten 1 list</code>"
                 )
                 return
@@ -4162,14 +4161,14 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 thumb_warning = " ⚠️ HABIS" if thumb_total > 0 and thumb_available == 0 else ""
                 plan_lines.append(
                     f"• <b>{p.get('name', '')}</b>\n"
-                    f"  📦 Antrian: {q} media | 🔗 {chain_len} bot chain\n"
-                    f"  🖼 Thumbnail: {thumb_available}/{thumb_total} tersedia{thumb_warning}"
+                    f"  📦 {q} media | 🔗 {chain_len} bot\n"
+                    f"  🖼 Thumbnail: {thumb_available}/{thumb_total}{thumb_warning}"
                 )
             plan_list = "\n\n".join(plan_lines)
             await message.answer(
-                f"📋 <b>Content Plan Tersedia:</b>\n\n{plan_list}\n\n"
-                f"Format: <code>/buatkonten [jumlah] [plan1] [plan2] ...</code>\n"
-                f"Contoh 1 plan: <code>/buatkonten 1 LIST1</code>\n"
+                f"📋 <b>Buat Konten — Folder Tersedia:</b>\n\n{plan_list}\n\n"
+                f"Format: <code>/buatkonten [jumlah] [folder1] [folder2] ...</code>\n"
+                f"Contoh 1: <code>/buatkonten 1 LIST1</code>\n"
                 f"Contoh multi: <code>/buatkonten 1 LIST1 LIST2 LIST3</code>"
             )
             return
@@ -4228,8 +4227,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             plan_info_lines.append(f"• <b>{p.get('name')}</b> — {q} antrian | {len(p.get('bot_chain', []))} bot chain")
 
         progress_text = (
-            f"⏳ Memproses <b>{len(found_plans)} plan</b> × {batch_limit} konten...\n\n"
-            + "\n".join(plan_info_lines)
+            f"⏳ Memproses <b>{len(found_plans)} Folder</b>..."
         )
         if not_found_names:
             progress_text += f"\n\n⚠️ Tidak ditemukan: {', '.join(not_found_names)}"
