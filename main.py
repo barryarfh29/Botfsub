@@ -5745,6 +5745,27 @@ async def trigger_content_plan(plan_id: str, payload: ContentPlanTriggerRequest,
     return result
 
 
+@app.delete("/api/content-plans/{plan_id}/queue")
+async def clear_content_plan_queue(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus semua antrian (stok media) untuk folder tertentu."""
+    try:
+        oid = ObjectId(plan_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Plan ID tidak valid")
+    plan = await db.content_plans.find_one({"_id": oid})
+    if not plan:
+        raise HTTPException(status_code=404, detail="Folder tidak ditemukan")
+    result = await db.content_plan_queue.delete_many({"plan_id": plan_id, "processed": False})
+    return {"ok": True, "message": f"Antrian '{plan.get('name', '')}' dihapus.", "deleted": result.deleted_count}
+
+
+@app.delete("/api/content-plans/queue/all")
+async def clear_all_content_plan_queues(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus semua antrian (stok media) untuk semua folder."""
+    result = await db.content_plan_queue.delete_many({"processed": False})
+    return {"ok": True, "message": "Semua antrian dihapus.", "deleted": result.deleted_count}
+
+
 @app.get("/api/content-plans/{plan_id}/history")
 async def content_plan_history(plan_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
     """Riwayat job content plan."""
