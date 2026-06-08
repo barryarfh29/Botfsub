@@ -3508,9 +3508,10 @@ async def run_content_plan_job(
                 post_caption = caption_payload.get("text") or rendered_caption
                 post_reply_markup = caption_payload.get("reply_markup")
 
-                # Post ke Channel Distribusi menggunakan bot terluar
-                protect_content = bool(outer_bot_doc.get("protect_content", False))
-
+                # Post ke Channel Distribusi menggunakan bot terluar.
+                # Catatan: post di Channel Distribusi adalah post promo (thumbnail + link)
+                # yang memang harus bisa di-forward/disebar. protect_content hanya berlaku
+                # untuk konten asli yang dikirim ke user lewat link FSub, bukan post promo ini.
                 if thumb_file_id:
                     # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
@@ -3518,7 +3519,6 @@ async def run_content_plan_job(
                         distribution_chat_id, thumb_file_id,
                         caption=send_caption,
                         reply_markup=post_reply_markup,
-                        protect_content=protect_content,
                     )
                 else:
                     # Tidak ada thumbnail → kirim teks saja
