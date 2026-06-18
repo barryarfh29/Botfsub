@@ -530,6 +530,7 @@ class ContentPlanRequest(BaseModel):
     schedule_minute: Optional[int] = None
     caption_template: Optional[str] = None
     footer_text: Optional[str] = None
+    recycle_thumbnails: Optional[bool] = None  # Kalau True, thumbnail yang habis akan dipakai ulang dari awal
     enabled: bool = True
 
 
@@ -3320,12 +3321,31 @@ async def generate_chain_links(
 async def pick_thumbnail_caption(plan_id: str) -> Optional[Dict[str, Any]]:
     """Ambil 1 thumbnail+caption yang belum pernah dipakai (random). Tandai sebagai used.
 
-    Anti-duplikat: sekali dipakai, tidak akan terpilih lagi sampai di-reset.
+    Anti-duplikat: sekali dipakai, tidak akan terpilih lagi.
+    Kalau semua sudah terpakai DAN plan punya setting recycle_thumbnails=True,
+    reset semua jadi unused dan mulai ulang dari awal.
     """
     # Ambil semua yang belum dipakai
     unused = await db.content_thumbnails.find(
         {"plan_id": plan_id, "used": False}
     ).to_list(length=1000)
+
+    if not unused:
+        # Cek apakah plan ini punya setting recycle
+        plan = await db.content_plans.find_one({"_id": ObjectId(plan_id)})
+        recycle = bool((plan or {}).get("recycle_thumbnails", False))
+        if recycle:
+            # Reset semua thumbnail jadi unused
+            result = await db.content_thumbnails.update_many(
+                {"plan_id": plan_id, "used": True},
+                {"$set": {"used": False, "used_at": None}},
+            )
+            if result.modified_count > 0:
+                logger.info("Content plan %s: recycled %d thumbnails.", plan_id, result.modified_count)
+                # Ambil ulang setelah reset
+                unused = await db.content_thumbnails.find(
+                    {"plan_id": plan_id, "used": False}
+                ).to_list(length=1000)
 
     if not unused:
         return None
@@ -5637,6 +5657,7 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
+        "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else False,
         "enabled": payload.enabled,
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -5706,6 +5727,7 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
+        "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else bool(plan.get("recycle_thumbnails", False)),
         "enabled": payload.enabled,
         "updated_at": now_utc(),
     }
