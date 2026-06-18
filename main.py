@@ -138,6 +138,9 @@ TELEGRAM_API_HASH = os.getenv("TELEGRAM_API_HASH", "")
 BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rekap WIB
 BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "") or os.getenv("BARTER_CHECK_MINUTES", "") or "0")  # Menit rekap WIB
 BARTER_RECHECK_INTERVAL = int(os.getenv("BARTER_RECHECK_INTERVAL", "600") or "600")
+# Reminder: jam berapa kirim pengingat kalau admin belum kirim list barter hari ini.
+# Bisa diisi beberapa jam dipisah koma, misal "10,14" → reminder jam 10 dan jam 14 WIB.
+BARTER_REMINDER_HOURS = [int(h.strip()) for h in (os.getenv("BARTER_REMINDER_HOURS", "10,14") or "10,14").split(",") if h.strip().isdigit()]
 barter_checker: Optional[BarterChecker] = None
 if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
     barter_checker = BarterChecker(TELEGRAM_API_ID, TELEGRAM_API_HASH, db)
@@ -6697,6 +6700,19 @@ async def _barter_scheduler():
 
             # Periodic recheck (hanya kalau belum jam rekap)
             if barter_checker and await barter_checker.is_logged_in():
+                # --- Reminder kalau admin belum kirim list ---
+                if current_hour in BARTER_REMINDER_HOURS and db is not None:
+                    reminder_flag_id = f"reminder_{today}_{current_hour}"
+                    reminder_done = bool(await db.barter_recap_flags.find_one({"_id": reminder_flag_id}))
+                    if not reminder_done:
+                        with suppress(Exception):
+                            await barter_checker.send_no_list_reminder(reminder_hour=current_hour)
+                        await db.barter_recap_flags.update_one(
+                            {"_id": reminder_flag_id},
+                            {"$set": {"done": True, "at": datetime.now(timezone.utc)}},
+                            upsert=True,
+                        )
+
                 await barter_checker.run_periodic_recheck()
 
             await asyncio.sleep(BARTER_RECHECK_INTERVAL)

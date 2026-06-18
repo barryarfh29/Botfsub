@@ -1528,3 +1528,41 @@ class BarterChecker:
             finally:
                 if not shared:
                     await client.disconnect()
+
+    async def send_no_list_reminder(self, reminder_hour: int = 0):
+        """Kirim reminder ke group yang dimonitor kalau belum ada list barter hari ini."""
+        today = now_wib().strftime("%Y-%m-%d")
+
+        # Cek apakah sudah ada list barter hari ini
+        has_list = bool(await self.db.barter_lists.find_one({"date": today}))
+        if has_list:
+            # Sudah ada list → tidak perlu reminder
+            return
+
+        monitored = await self.get_monitored_groups()
+        if not monitored:
+            return
+
+        client = await self.get_client()
+        if not client:
+            return
+
+        shared = self._is_shared_client(client)
+        now = now_wib()
+        hour_str = f"{now.strftime('%H:%M')} WIB"
+
+        msg = (
+            f"⏰ <b>Reminder Barter</b>\n\n"
+            f"Belum ada list barter yang masuk hari ini ({today}).\n\n"
+            f"Admin, jangan lupa kirim list barter ke group ini ya supaya bisa dicek otomatis. 🙏\n\n"
+            f"<i>Reminder otomatis — {hour_str}</i>"
+        )
+
+        try:
+            for chat_id in monitored:
+                with suppress(Exception):
+                    await client.send_message(int(chat_id), msg, parse_mode="html")
+                    await asyncio.sleep(1)
+        finally:
+            if not shared:
+                await client.disconnect()
