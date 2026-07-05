@@ -4788,7 +4788,13 @@ async def on_startup():
 
     async def _safe_start(bot_doc):
         try:
-            await start_bot_runner(bot_doc)
+            await asyncio.wait_for(start_bot_runner(bot_doc), timeout=30)
+        except asyncio.TimeoutError:
+            logger.error("Timeout auto-start bot %s (30s) — skipping", bot_doc.get("username", bot_doc["_id"]))
+            await db.bots.update_one(
+                {"_id": bot_doc["_id"]},
+                {"$set": {"is_running": False, "last_error": "Startup timeout 30s", "updated_at": now_utc()}},
+            )
         except Exception as exc:
             logger.exception("Gagal auto-start bot")
             await db.bots.update_one(
@@ -4804,8 +4810,11 @@ async def on_startup():
     if barter_checker:
         _barter_scheduler_task = asyncio.create_task(_barter_scheduler())
         # Start userbot listener jika sudah login
-        if await barter_checker.is_logged_in():
-            await barter_checker.start_listener()
+        try:
+            if await asyncio.wait_for(barter_checker.is_logged_in(), timeout=10):
+                await asyncio.wait_for(barter_checker.start_listener(), timeout=15)
+        except (asyncio.TimeoutError, Exception) as exc:
+            logger.warning("Barter checker startup skipped: %s", exc)
         logger.info("Barter checker scheduler started (recap at %02d:00 WIB)", BARTER_CHECK_HOUR)
 
     # Start auto content scheduler
