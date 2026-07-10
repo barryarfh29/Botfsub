@@ -4355,6 +4355,33 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         )
         logger.debug("/bcast reply-only started: bot=%s targets=%s user=%s button=%s", bot_doc.get("username"), target_total, user_id, source_content.get("button_count", 0))
 
+    @router.message(Command("users"))
+    async def on_users_command(message: Message):
+        """Lihat jumlah user yang pernah start bot ini."""
+        bot_doc = await get_cached_bot_doc(bot_object_id)
+        if not bot_doc:
+            await message.answer("Bot belum terdaftar di panel.")
+            return
+        track_bot_user_from_message(message, bot_doc, bot_object_id)
+        user_id = message.from_user.id if message.from_user else None
+        if not is_allowed_panel_admin(bot_doc, user_id):
+            await answer_not_allowed(message, bot_doc)
+            return
+
+        total_users = await db.bot_users.count_documents({"bot_object_id": bot_object_id})
+        active_users = await db.bot_users.count_documents({"bot_object_id": bot_object_id, "is_blocked": {"$ne": True}})
+        blocked_users = total_users - active_users
+
+        bot_username = str(bot_doc.get("username") or "").lstrip("@")
+        text = (
+            f"👥 <b>Statistik User</b> — @{bot_username}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📊 Total user: <b>{total_users}</b>\n"
+            f"✅ Aktif: <b>{active_users}</b>\n"
+            f"🚫 Blocked bot: <b>{blocked_users}</b>\n"
+        )
+        await message.answer(text)
+
     @router.channel_post()
     async def on_channel_database_post(message: Message):
         bot_doc = await get_cached_bot_doc(bot_object_id)
