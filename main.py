@@ -5361,6 +5361,13 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     except Exception as exc:
         raise HTTPException(status_code=400, detail=f"Token tidak valid: {exc}")
 
+    # Double check: mungkin bot sudah ada berdasarkan bot_id (token beda format di DB)
+    existing_by_id = await db.bots.find_one({"bot_id": me.id})
+    if existing_by_id:
+        await db.bots.update_one({"_id": existing_by_id["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+        invalidate_bot_cache(existing_by_id["_id"])
+        return {"message": f"Bot @{existing_by_id.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing_by_id)}
+
     owner_id = await get_default_owner_id()
     default_settings = group.get("default_settings") or {}
     default_channels = group.get("default_channels") or {}
@@ -5391,7 +5398,16 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
         "updated_at": now_utc(),
     }
 
-    inserted = await db.bots.insert_one(bot_doc)
+    try:
+        inserted = await db.bots.insert_one(bot_doc)
+    except DuplicateKeyError:
+        # Bot sudah ada (race condition) — pindahkan ke group
+        existing_final = await db.bots.find_one({"token": token}) or await db.bots.find_one({"bot_id": me.id})
+        if existing_final:
+            await db.bots.update_one({"_id": existing_final["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+            invalidate_bot_cache(existing_final["_id"])
+            return {"message": f"Bot @{existing_final.get('username', '?')} sudah terdaftar, dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing_final)}
+        raise HTTPException(status_code=409, detail="Bot dengan token ini sudah terdaftar.")
     saved = await db.bots.find_one({"_id": inserted.inserted_id})
     return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot": serialize_doc(saved)}
 
