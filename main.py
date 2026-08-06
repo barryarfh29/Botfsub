@@ -594,6 +594,18 @@ async def require_admin(request: Request):
     return True
 
 
+def get_group_id_from_request(request: Request) -> Optional[str]:
+    """Extract group_id (toko aktif) dari request.
+
+    Cek header x-group-id, lalu query param group_id. Return None kalau tidak ada (mode 'Semua').
+    Pattern ini mengikuti pola x-store-id dari project multi-toko.
+    """
+    group_id = request.headers.get("x-group-id", "").strip()
+    if not group_id:
+        group_id = request.query_params.get("group_id", "").strip()
+    return group_id if group_id else None
+
+
 async def get_app_settings() -> Dict[str, Any]:
     settings = await db.settings.find_one({"_id": "global"}) or {"_id": "global"}
     if not settings.get("default_owner_id") and DEFAULT_OWNER_ID > 0:
@@ -4934,9 +4946,18 @@ async def login(payload: LoginRequest):
 
 
 @app.get("/api/dashboard")
-async def dashboard(_: bool = Depends(require_admin), __=Depends(require_db)):
-    bots = await db.bots.find({}).sort("created_at", -1).to_list(length=100)
-    items_count = await db.items.count_documents({})
+async def dashboard(request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    group_id = get_group_id_from_request(request)
+    bot_query = {"group_id": group_id} if group_id else {}
+    bots = await db.bots.find(bot_query).sort("created_at", -1).to_list(length=100)
+
+    # Items count juga filter per group (hanya hitung items dari bot-bot di group ini)
+    if group_id:
+        bot_oids = [str(b["_id"]) for b in bots]
+        items_count = await db.items.count_documents({"bot_object_id": {"$in": bot_oids}}) if bot_oids else 0
+    else:
+        items_count = await db.items.count_documents({})
+
     settings = await get_app_settings()
     default_owner_id = clean_telegram_id(settings.get("default_owner_id"))
     serialized_bots = []
@@ -4952,6 +4973,7 @@ async def dashboard(_: bool = Depends(require_admin), __=Depends(require_db)):
             "default_owner_masked": mask_owner_id(default_owner_id) if default_owner_id else "",
         },
         "stats": {"items_count": items_count, "running_bots": len([b for b in bots if b.get("is_running")])},
+        "active_group_id": group_id,
     }
 
 
