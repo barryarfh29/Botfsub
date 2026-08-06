@@ -4972,7 +4972,7 @@ async def dashboard(request: Request, _: bool = Depends(require_admin), __=Depen
             "default_owner_id": default_owner_id,
             "default_owner_masked": mask_owner_id(default_owner_id) if default_owner_id else "",
         },
-        "stats": {"items_count": items_count, "running_bots": len([b for b in bots if b.get("is_running")])},
+        "stats": {"items_count": items_count, "total_bots": len(bots), "running_bots": len([b for b in bots if b.get("is_running")])},
         "active_group_id": group_id,
     }
 
@@ -5300,7 +5300,8 @@ async def create_bot_group(payload: BotGroupRequest, _: bool = Depends(require_a
     }
     result = await db.bot_groups.insert_one(doc)
     saved = await db.bot_groups.find_one({"_id": result.inserted_id})
-    return {"message": f"Group '{doc['name']}' dibuat.", "group": serialize_doc(saved)}
+    serialized = serialize_doc(saved)
+    return {"message": f"Group '{doc['name']}' dibuat.", "id": serialized.get("id"), "group": serialized}
 
 
 @app.get("/api/bot-groups/{group_id}")
@@ -5431,7 +5432,7 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
             return {"message": f"Bot @{existing_final.get('username', '?')} sudah terdaftar, dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing_final)}
         raise HTTPException(status_code=409, detail="Bot dengan token ini sudah terdaftar.")
     saved = await db.bots.find_one({"_id": inserted.inserted_id})
-    return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot": serialize_doc(saved)}
+    return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot_id": str(inserted.inserted_id), "bot": serialize_doc(saved)}
 
 
 @app.post("/api/bot-groups/{group_id}/move-bot/{bot_id}")
@@ -5480,7 +5481,7 @@ async def apply_group_settings_to_all(group_id: str, _: bool = Depends(require_a
         updates["required_channels"] = default_channels["required_channels"]
 
     result = await db.bots.update_many({"group_id": group_id}, {"$set": updates})
-    return {"message": f"Settings diterapkan ke {result.modified_count} bot di group '{group['name']}'."}
+    return {"message": f"Settings diterapkan ke {result.modified_count} bot di group '{group['name']}'.", "applied_count": result.modified_count}
 
 
 @app.post("/api/bots/{bot_id}/settings")
