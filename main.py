@@ -460,6 +460,7 @@ class BotPerformanceSettings(BaseModel):
 class BotSettingRequest(BaseModel):
     protect_content: Optional[bool] = None
     anti_external_telegram_links: Optional[bool] = None
+    label: Optional[str] = None  # Label/tag bot, misal "Indonesia", "Malaysia"
     # Legacy: admin konten lama tetap dianggap punya semua izin jika role baru kosong.
     content_admin_ids: Optional[List[int]] = None
     # Role admin lebih rapi. Owner selalu punya semua izin.
@@ -5212,10 +5213,33 @@ async def delete_bot(bot_id: str, _: bool = Depends(require_admin), __=Depends(r
     return {"message": "Bot dihapus."}
 
 
+class BotLabelRequest(BaseModel):
+    label: str = Field("", max_length=50)
+
+
+@app.post("/api/bots/{bot_id}/label")
+async def set_bot_label(bot_id: str, payload: BotLabelRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Set label/tag bot untuk pengelompokan (misal: Indonesia, Malaysia, dll)."""
+    bot_doc = await get_bot_doc_by_oid(bot_id)
+    label = str(payload.label).strip()[:50]
+    await db.bots.update_one({"_id": bot_doc["_id"]}, {"$set": {"label": label, "updated_at": now_utc()}})
+    invalidate_bot_cache(bot_doc["_id"])
+    return {"message": f"Label bot diset: '{label}'" if label else "Label bot dihapus.", "label": label}
+
+
+@app.get("/api/bot-labels")
+async def list_bot_labels(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Ambil semua label unik yang dipakai bot-bot di panel."""
+    labels = await db.bots.distinct("label", {"label": {"$exists": True, "$ne": ""}})
+    return {"labels": sorted(labels)}
+
+
 @app.post("/api/bots/{bot_id}/settings")
 async def update_bot_settings(bot_id: str, payload: BotSettingRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
     bot_doc = await get_bot_doc_by_oid(bot_id)
     updates: Dict[str, Any] = {"updated_at": now_utc()}
+    if payload.label is not None:
+        updates["label"] = str(payload.label).strip()[:50]
     if payload.protect_content is not None:
         updates["protect_content"] = bool(payload.protect_content)
     if payload.anti_external_telegram_links is not None:
