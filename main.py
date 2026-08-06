@@ -566,6 +566,18 @@ class AssistantCheckBarterRequest(BaseModel):
     only_passed_slots: bool = True
 
 
+class BotGroupRequest(BaseModel):
+    name: str = Field(..., min_length=1, max_length=50)
+    # Template setting yang otomatis diterapkan ke bot baru di group ini
+    default_settings: Optional[Dict[str, Any]] = None  # protect_content, anti_external_telegram_links, custom_texts, media_caption_template, dll
+    default_channels: Optional[Dict[str, Any]] = None  # storage_channel, required_channels
+    default_auto_content: Optional[Dict[str, Any]] = None  # auto_content config template
+
+
+class BotGroupAddBotRequest(BaseModel):
+    token: str = Field(..., min_length=20)
+
+
 async def require_db():
     if db is None:
         raise HTTPException(status_code=500, detail="MONGO_URI belum dikonfigurasi.")
@@ -1474,6 +1486,8 @@ async def ensure_indexes():
     await db.items.create_index([("bot_object_id", 1), ("storage_post_key", 1)])
     await db.template_presets.create_index("name", unique=True)
     await db.template_presets.create_index("updated_at")
+    await db.bots.create_index("group_id")
+    await db.bot_groups.create_index("name")
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1), ("channels_signature", 1)], unique=True)
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1)])
     # Auto Content Generator
@@ -5232,6 +5246,203 @@ async def list_bot_labels(_: bool = Depends(require_admin), __=Depends(require_d
     """Ambil semua label unik yang dipakai bot-bot di panel."""
     labels = await db.bots.distinct("label", {"label": {"$exists": True, "$ne": ""}})
     return {"labels": sorted(labels)}
+
+
+# =========================
+# BOT GROUPS (Folder/Workspace)
+# =========================
+
+@app.get("/api/bot-groups")
+async def list_bot_groups(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """List semua bot group/folder."""
+    groups = await db.bot_groups.find({}).sort("created_at", -1).to_list(length=100)
+    result = []
+    for group in groups:
+        g = serialize_doc(group)
+        # Hitung jumlah bot di group ini
+        g["bot_count"] = await db.bots.count_documents({"group_id": str(group["_id"])})
+        result.append(g)
+    return {"groups": result}
+
+
+@app.post("/api/bot-groups")
+async def create_bot_group(payload: BotGroupRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Buat group/folder baru untuk bot."""
+    doc = {
+        "name": str(payload.name).strip()[:50],
+        "default_settings": payload.default_settings or {},
+        "default_channels": payload.default_channels or {},
+        "default_auto_content": payload.default_auto_content or {},
+        "created_at": now_utc(),
+        "updated_at": now_utc(),
+    }
+    result = await db.bot_groups.insert_one(doc)
+    saved = await db.bot_groups.find_one({"_id": result.inserted_id})
+    return {"message": f"Group '{doc['name']}' dibuat.", "group": serialize_doc(saved)}
+
+
+@app.get("/api/bot-groups/{group_id}")
+async def get_bot_group(group_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Detail group + daftar bot di dalamnya."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+    bots = await db.bots.find({"group_id": group_id}).sort("created_at", -1).to_list(length=100)
+    return {
+        "group": serialize_doc(group),
+        "bots": [serialize_doc(b) for b in bots],
+    }
+
+
+@app.put("/api/bot-groups/{group_id}")
+async def update_bot_group(group_id: str, payload: BotGroupRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Update nama dan default settings group."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+    updates = {
+        "name": str(payload.name).strip()[:50],
+        "default_settings": payload.default_settings or group.get("default_settings", {}),
+        "default_channels": payload.default_channels or group.get("default_channels", {}),
+        "default_auto_content": payload.default_auto_content or group.get("default_auto_content", {}),
+        "updated_at": now_utc(),
+    }
+    await db.bot_groups.update_one({"_id": oid}, {"$set": updates})
+    saved = await db.bot_groups.find_one({"_id": oid})
+    return {"message": "Group diperbarui.", "group": serialize_doc(saved)}
+
+
+@app.delete("/api/bot-groups/{group_id}")
+async def delete_bot_group(group_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus group. Bot di dalamnya tetap ada tapi jadi tanpa group."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    await db.bot_groups.delete_one({"_id": oid})
+    # Lepas bot dari group (set group_id = None)
+    await db.bots.update_many({"group_id": group_id}, {"$unset": {"group_id": 1}})
+    return {"message": "Group dihapus. Bot tetap ada tapi tidak tergabung group manapun."}
+
+
+@app.post("/api/bot-groups/{group_id}/add-bot")
+async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Tambah bot baru langsung ke dalam group. Otomatis apply default settings dari group."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+
+    token = payload.token.strip()
+    # Cek apakah bot sudah terdaftar
+    existing = await db.bots.find_one({"token": token})
+    if existing:
+        # Bot sudah ada — pindahkan ke group ini
+        await db.bots.update_one({"_id": existing["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+        invalidate_bot_cache(existing["_id"])
+        return {"message": f"Bot @{existing.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing)}
+
+    # Bot baru — register + apply default settings
+    try:
+        temp_bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+        me = await temp_bot.get_me()
+        await temp_bot.session.close()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Token tidak valid: {exc}")
+
+    owner_id = await get_default_owner_id()
+    default_settings = group.get("default_settings") or {}
+    default_channels = group.get("default_channels") or {}
+
+    bot_doc = {
+        "token": token,
+        "bot_id": me.id,
+        "username": me.username,
+        "first_name": me.first_name,
+        "owner_id": owner_id,
+        "group_id": group_id,
+        "label": group["name"],
+        "is_running": False,
+        # Apply default settings dari group
+        "protect_content": default_settings.get("protect_content", False),
+        "anti_external_telegram_links": default_settings.get("anti_external_telegram_links", False),
+        "custom_texts": default_settings.get("custom_texts", {}),
+        "media_caption_template": default_settings.get("media_caption_template", ""),
+        "content_admin_ids": default_settings.get("content_admin_ids", []),
+        "upload_admin_ids": default_settings.get("upload_admin_ids", []),
+        "get_admin_ids": default_settings.get("get_admin_ids", []),
+        "broadcast_admin_ids": default_settings.get("broadcast_admin_ids", []),
+        "performance_settings": default_settings.get("performance_settings", {}),
+        # Apply default channels
+        "storage_channel": default_channels.get("storage_channel"),
+        "required_channels": default_channels.get("required_channels", []),
+        "created_at": now_utc(),
+        "updated_at": now_utc(),
+    }
+
+    inserted = await db.bots.insert_one(bot_doc)
+    saved = await db.bots.find_one({"_id": inserted.inserted_id})
+    return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot": serialize_doc(saved)}
+
+
+@app.post("/api/bot-groups/{group_id}/move-bot/{bot_id}")
+async def move_bot_to_group(group_id: str, bot_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Pindahkan bot yang sudah ada ke group lain."""
+    try:
+        group_oid = ObjectId(group_id)
+        bot_oid = ObjectId(bot_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": group_oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+    bot_doc = await db.bots.find_one({"_id": bot_oid})
+    if not bot_doc:
+        raise HTTPException(status_code=404, detail="Bot tidak ditemukan")
+    await db.bots.update_one({"_id": bot_oid}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+    invalidate_bot_cache(bot_oid)
+    return {"message": f"Bot @{bot_doc.get('username', '?')} dipindahkan ke group '{group['name']}'."}
+
+
+@app.post("/api/bot-groups/{group_id}/apply-settings")
+async def apply_group_settings_to_all(group_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Apply default settings group ke SEMUA bot di group ini (bulk update)."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+
+    default_settings = group.get("default_settings") or {}
+    default_channels = group.get("default_channels") or {}
+    updates: Dict[str, Any] = {"updated_at": now_utc()}
+
+    # Apply settings
+    for key in ["protect_content", "anti_external_telegram_links", "custom_texts", "media_caption_template",
+                "content_admin_ids", "upload_admin_ids", "get_admin_ids", "broadcast_admin_ids", "performance_settings"]:
+        if key in default_settings:
+            updates[key] = default_settings[key]
+    # Apply channels
+    if default_channels.get("storage_channel"):
+        updates["storage_channel"] = default_channels["storage_channel"]
+    if default_channels.get("required_channels"):
+        updates["required_channels"] = default_channels["required_channels"]
+
+    result = await db.bots.update_many({"group_id": group_id}, {"$set": updates})
+    return {"message": f"Settings diterapkan ke {result.modified_count} bot di group '{group['name']}'."}
 
 
 @app.post("/api/bots/{bot_id}/settings")
