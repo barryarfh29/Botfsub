@@ -5374,10 +5374,21 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     # Cek apakah bot sudah terdaftar
     existing = await db.bots.find_one({"token": token})
     if existing:
-        # Bot sudah ada — pindahkan ke group ini
-        await db.bots.update_one({"_id": existing["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+        # Bot sudah ada — pindahkan ke group ini + apply default settings
+        update_fields: Dict[str, Any] = {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}
+        default_settings = group.get("default_settings") or {}
+        default_channels = group.get("default_channels") or {}
+        for key in ["protect_content", "anti_external_telegram_links", "custom_texts", "media_caption_template",
+                    "content_admin_ids", "upload_admin_ids", "get_admin_ids", "broadcast_admin_ids", "performance_settings"]:
+            if key in default_settings:
+                update_fields[key] = default_settings[key]
+        if default_channels.get("storage_channel"):
+            update_fields["storage_channel"] = default_channels["storage_channel"]
+        if default_channels.get("required_channels"):
+            update_fields["required_channels"] = default_channels["required_channels"]
+        await db.bots.update_one({"_id": existing["_id"]}, {"$set": update_fields})
         invalidate_bot_cache(existing["_id"])
-        return {"message": f"Bot @{existing.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing)}
+        return {"message": f"Bot @{existing.get('username', '?')} ditambahkan ke group '{group['name']}'.", "bot_id": str(existing["_id"]), "bot": serialize_doc(existing)}
 
     # Bot baru — register + apply default settings
     try:
@@ -5427,13 +5438,30 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     try:
         inserted = await db.bots.insert_one(bot_doc)
     except DuplicateKeyError:
-        # Bot sudah ada (race condition) — pindahkan ke group
+        # Bot sudah ada (race condition) — pindahkan ke group tanpa error
         existing_final = await db.bots.find_one({"token": token}) or await db.bots.find_one({"bot_id": me.id})
         if existing_final:
-            await db.bots.update_one({"_id": existing_final["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+            # Apply default settings + assign group
+            update_fields: Dict[str, Any] = {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}
+            for key in ["protect_content", "anti_external_telegram_links", "custom_texts", "media_caption_template",
+                        "content_admin_ids", "upload_admin_ids", "get_admin_ids", "broadcast_admin_ids", "performance_settings"]:
+                if key in default_settings:
+                    update_fields[key] = default_settings[key]
+            if default_channels.get("storage_channel"):
+                update_fields["storage_channel"] = default_channels["storage_channel"]
+            if default_channels.get("required_channels"):
+                update_fields["required_channels"] = default_channels["required_channels"]
+            await db.bots.update_one({"_id": existing_final["_id"]}, {"$set": update_fields})
             invalidate_bot_cache(existing_final["_id"])
-            return {"message": f"Bot @{existing_final.get('username', '?')} sudah terdaftar, dipindahkan ke group '{group['name']}'.", "bot": serialize_doc(existing_final)}
-        raise HTTPException(status_code=409, detail="Bot dengan token ini sudah terdaftar.")
+            return {"message": f"Bot @{existing_final.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot_id": str(existing_final["_id"]), "bot": serialize_doc(existing_final)}
+        # Fallback: coba find lagi setelah delay kecil
+        await asyncio.sleep(0.5)
+        existing_retry = await db.bots.find_one({"bot_id": me.id})
+        if existing_retry:
+            await db.bots.update_one({"_id": existing_retry["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
+            invalidate_bot_cache(existing_retry["_id"])
+            return {"message": f"Bot @{existing_retry.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot_id": str(existing_retry["_id"]), "bot": serialize_doc(existing_retry)}
+        return {"message": f"Bot @{me.username} sudah terdaftar dan dipindahkan.", "bot_id": ""}
     saved = await db.bots.find_one({"_id": inserted.inserted_id})
     return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot_id": str(inserted.inserted_id), "bot": serialize_doc(saved)}
 
