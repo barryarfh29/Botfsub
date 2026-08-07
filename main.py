@@ -6449,10 +6449,18 @@ async def import_captions_txt(plan_id: str, request: Request, _: bool = Depends(
         except Exception:
             raise HTTPException(status_code=400, detail="File tidak bisa dibaca. Gunakan encoding UTF-8.")
 
-    # Parse baris per baris
-    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    # Parse caption: support 2 mode
+    # 1. Kalau file mengandung separator "---" → split per blok (1 blok = 1 caption, bisa multi-baris)
+    # 2. Kalau tidak ada "---" → fallback: 1 baris = 1 caption (behavior lama)
+    if "\n---" in text or text.strip().startswith("---"):
+        # Mode blok: split per "---"
+        blocks = re.split(r"\n---\s*\n?|\n?---\s*\n", text)
+        lines = [block.strip() for block in blocks if block.strip()]
+    else:
+        # Mode baris (legacy): 1 baris = 1 caption
+        lines = [line.strip() for line in text.splitlines() if line.strip()]
     if not lines:
-        raise HTTPException(status_code=400, detail="File tidak berisi caption. Isi 1 caption per baris.")
+        raise HTTPException(status_code=400, detail="File tidak berisi caption. Isi 1 caption per baris, atau pisahkan dengan --- untuk caption multi-baris.")
 
     # Cek apakah ada entry yang sudah punya foto tapi caption kosong
     empty_caption_entries = await db.content_thumbnails.find(
