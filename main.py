@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import hashlib
 import html
 import logging
@@ -139,7 +139,7 @@ BARTER_CHECK_HOUR = int(os.getenv("BARTER_CHECK_HOUR", "23") or "23")  # Jam rek
 BARTER_CHECK_MINUTE = int(os.getenv("BARTER_CHECK_MINUTE", "") or os.getenv("BARTER_CHECK_MINUTES", "") or "0")  # Menit rekap WIB
 BARTER_RECHECK_INTERVAL = int(os.getenv("BARTER_RECHECK_INTERVAL", "600") or "600")
 # Reminder: jam berapa kirim pengingat kalau admin belum kirim list barter hari ini.
-# Bisa diisi beberapa jam dipisah koma, misal "10,14" â†’ reminder jam 10 dan jam 14 WIB.
+# Bisa diisi beberapa jam dipisah koma, misal "10,14" → reminder jam 10 dan jam 14 WIB.
 BARTER_REMINDER_HOURS = [int(h.strip()) for h in (os.getenv("BARTER_REMINDER_HOURS", "10,14") or "10,14").split(",") if h.strip().isdigit()]
 barter_checker: Optional[BarterChecker] = None
 if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
@@ -253,7 +253,7 @@ CUSTOM_MEDIA_CAPTION = os.getenv("CUSTOM_MEDIA_CAPTION", "true").lower() in {"1"
 CUSTOM_MEDIA_CAPTION_OVERRIDE = os.getenv("CUSTOM_MEDIA_CAPTION_OVERRIDE", "false").lower() in {"1", "true", "yes", "on"}
 
 # Auto Content Generator
-# Fitur otomatis: ambil media dari Channel Sumber â†’ buat link FSub â†’ post ke Channel Distribusi.
+# Fitur otomatis: ambil media dari Channel Sumber → buat link FSub → post ke Channel Distribusi.
 AUTO_CONTENT_ENABLED = os.getenv("AUTO_CONTENT_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
 AUTO_CONTENT_HOUR = int(os.getenv("AUTO_CONTENT_HOUR", "6") or "6")
 AUTO_CONTENT_MINUTE = int(os.getenv("AUTO_CONTENT_MINUTE", "0") or "0")
@@ -261,11 +261,11 @@ AUTO_CONTENT_BATCH_LIMIT = int(os.getenv("AUTO_CONTENT_BATCH_LIMIT", "50") or "5
 AUTO_CONTENT_DELAY = float(os.getenv("AUTO_CONTENT_DELAY", "1.0") or "1.0")
 DEFAULT_AUTO_CONTENT_CAPTION = (
     "{title}\n\n"
-    "ðŸ‘‰ {link}\n\n"
+    "👉 {link}\n\n"
     "{footer}"
 )
 DEFAULT_AUTO_CONTENT_FOOTER = ""
-DEFAULT_AUTO_CONTENT_TITLE = "ðŸ”— Konten Baru"
+DEFAULT_AUTO_CONTENT_TITLE = "🔗 Konten Baru"
 
 # Setting runtime global dari website. ENV tetap menjadi fallback awal saat deploy baru,
 # tetapi nilai operasional bisa diubah dari tab Global tanpa edit EasyPanel/VPS.
@@ -369,27 +369,27 @@ CUSTOM_TEXT_KEYS = {
 
 DEFAULT_CUSTOM_TEXTS = {
     "start_message": (
-        "ðŸ‘‹ <b>Selamat datang di {bot_name}</b>\n\n"
+        "👋 <b>Selamat datang di {bot_name}</b>\n\n"
         "Bot ini digunakan untuk membuka konten dari link FSub yang sudah dibagikan.\n\n"
         "Cara pakai:\n"
         "1. Klik link FSub yang kamu dapatkan.\n"
         "2. Join channel wajib jika diminta.\n"
         "3. Tekan <b>Saya Sudah Join</b> untuk menerima konten.{join_note}\n\n"
-        "âš ï¸ User biasa tidak bisa membuat link. Hanya owner/admin konten yang diberi izin."
+        "⚠️ User biasa tidak bisa membuat link. Hanya owner/admin konten yang diberi izin."
     ),
     "help_message": (
-        "â„¹ï¸ <b>Bantuan FSub</b>\n\n"
+        "ℹ️ <b>Bantuan FSub</b>\n\n"
         "Buka bot melalui link FSub yang kamu dapatkan.\n"
         "Kalau diminta join channel, join semua channel lalu tekan <b>Saya Sudah Join</b>.\n\n"
         "Kalau hanya mengetik /start tanpa link, konten tidak akan dikirim karena tidak ada akses konten."
     ),
     "not_allowed_message": (
-        "âŒ Kamu tidak memiliki izin untuk membuat link.\n\n"
+        "❌ Kamu tidak memiliki izin untuk membuat link.\n\n"
         "Silakan gunakan link FSub yang sudah dibagikan. Jika belum punya link, hubungi admin."
     ),
     "join_required_message": "Kamu harus join channel wajib dulu, lalu tekan tombol <b>Saya Sudah Join</b>.",
     "invalid_code_message": "Kode tidak ditemukan atau sudah tidak valid.",
-    "link_created_message": "âœ… Link FSub berhasil dibuat:\n<code>{link}</code>",
+    "link_created_message": "✅ Link FSub berhasil dibuat:\n<code>{link}</code>",
     "external_link_blocked_message": (
         "Konten ditolak.\n\n"
         "Terdeteksi link/username bot Telegram luar.\n\n"
@@ -397,22 +397,22 @@ DEFAULT_CUSTOM_TEXTS = {
         "Hanya konten upload langsung atau link dari bot yang terdaftar di panel dengan chain bersih yang diperbolehkan."
     ),
     "storage_not_set_message": (
-        "âš ï¸ <b>Channel Database belum diset.</b>\n\n"
+        "⚠️ <b>Channel Database belum diset.</b>\n\n"
         "Bot belum bisa membuat link FSub sebelum memiliki Channel Database.\n"
-        "Silakan buka website panel â†’ menu <b>Channel</b> â†’ isi <b>Channel Database</b>, lalu klik <b>Validasi</b>."
+        "Silakan buka website panel → menu <b>Channel</b> → isi <b>Channel Database</b>, lalu klik <b>Validasi</b>."
     ),
     "storage_inaccessible_message": (
-        "âš ï¸ <b>Channel Database belum bisa diakses.</b>\n\n"
+        "⚠️ <b>Channel Database belum bisa diakses.</b>\n\n"
         "Bot belum bisa membuat link FSub karena belum bisa membaca Channel Database.\n"
         "Pastikan bot sudah dimasukkan ke Channel Database sebagai admin, lalu validasi ulang di website.\n\n"
         "Detail: <code>{detail}</code>"
     ),
     "storage_not_member_message": (
-        "âš ï¸ <b>Bot belum masuk Channel Database.</b>\n\n"
+        "⚠️ <b>Bot belum masuk Channel Database.</b>\n\n"
         "Bot belum bisa membuat link FSub. Masukkan bot ke Channel Database sebagai admin, beri izin Post Messages, lalu klik Validasi di website."
     ),
     "storage_permission_message": (
-        "âš ï¸ <b>Izin Channel Database belum cukup.</b>\n\n"
+        "⚠️ <b>Izin Channel Database belum cukup.</b>\n\n"
         "Untuk membuat link FSub, bot harus menjadi admin Channel Database dan punya izin <b>Post Messages</b>.\n"
         "Perbaiki izin bot di channel, lalu klik Validasi di website."
     ),
@@ -421,7 +421,7 @@ DEFAULT_CUSTOM_TEXTS = {
 }
 
 DEFAULT_MAINTENANCE_MESSAGE = (
-    "âš ï¸ <b>Bot sedang maintenance.</b>\n\n"
+    "⚠️ <b>Bot sedang maintenance.</b>\n\n"
     "Silakan coba lagi beberapa saat lagi."
 )
 
@@ -523,7 +523,7 @@ class AutoContentTriggerRequest(BaseModel):
 
 class ContentPlanRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
-    bot_chain: List[str] = Field(..., min_items=1)  # list bot_object_id, urutan: dalamâ†’luar
+    bot_chain: List[str] = Field(..., min_items=1)  # list bot_object_id, urutan: dalam→luar
     source_channel: str = Field(..., min_length=1)
     distribution_channel: str = Field(..., min_length=1)
     batch_limit: Optional[int] = None
@@ -641,7 +641,7 @@ def mask_owner_id(value: Any) -> str:
         return "-"
     if len(text) <= 4:
         return text
-    return f"â€¢â€¢â€¢â€¢{text[-4:]}"
+    return f"••••{text[-4:]}"
 
 
 def now_utc() -> datetime:
@@ -1016,11 +1016,7 @@ def token_hash(token: str) -> str:
 
 
 def safe_storage_channel(bot_doc: Dict[str, Any]) -> Dict[str, Any]:
-    """Normalize storage_channel: pastikan selalu return dict, bukan string.
-
-    Kalau storage_channel berupa string (dari group default_channels yang belum resolve),
-    konversi ke dict minimal agar kode yang panggil .get('chat_id') tidak crash.
-    """
+    """Normalize storage_channel: pastikan selalu return dict, bukan string."""
     value = bot_doc.get("storage_channel")
     if value is None:
         return {}
@@ -1030,12 +1026,10 @@ def safe_storage_channel(bot_doc: Dict[str, Any]) -> Dict[str, Any]:
         value = value.strip()
         if not value:
             return {}
-        # String yang berisi angka negatif â†’ chat_id
         try:
             chat_id = int(value)
             return {"chat_id": chat_id, "input": value, "title": "", "ok": False}
         except ValueError:
-            # Username seperti @channel
             return {"input": value, "title": value.lstrip("@"), "ok": False}
     return {}
 
@@ -1121,7 +1115,7 @@ def build_start_menu_keyboard(bot_doc: Dict[str, Any]) -> Optional[InlineKeyboar
             join_buttons.append(InlineKeyboardButton(text=target_name, url=url))
 
     rows = chunk_buttons(join_buttons, per_row=2)
-    rows.append([InlineKeyboardButton(text="â„¹ï¸ Bantuan", callback_data="fsub_help")])
+    rows.append([InlineKeyboardButton(text="ℹ️ Bantuan", callback_data="fsub_help")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1129,7 +1123,7 @@ def build_created_link_keyboard(link: str) -> InlineKeyboardMarkup:
     """Keyboard hasil generate link. Tombol copy memakai fitur CopyTextButton Telegram."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
-            [InlineKeyboardButton(text="ðŸ“‹ Copy Link", copy_text=CopyTextButton(text=link))],
+            [InlineKeyboardButton(text="📋 Copy Link", copy_text=CopyTextButton(text=link))],
         ]
     )
 
@@ -1177,7 +1171,7 @@ def render_custom_text(
     required_count = len(bot_doc.get("required_channels") or [])
     join_note = ""
     if required_count:
-        join_note = f"\n\nðŸ“¢ Bot ini memiliki {required_count} channel wajib join. Tombol channel tersedia di bawah."
+        join_note = f"\n\n📢 Bot ini memiliki {required_count} channel wajib join. Tombol channel tersedia di bawah."
 
     values: Dict[str, Any] = {
         "bot_name": title,
@@ -1545,7 +1539,7 @@ async def ensure_indexes():
     # Thumbnail + Caption pool (anti-duplikat)
     await db.content_thumbnails.create_index([("plan_id", 1), ("used", 1), ("created_at", 1)])
     await db.content_thumbnails.create_index([("plan_id", 1), ("used_at", 1)])
-    # Barter checker â€” wrapped to prevent index conflict crash
+    # Barter checker — wrapped to prevent index conflict crash
     for _idx in [
         lambda: db.barter_lists.create_index("created_at"),
         lambda: db.barter_groups.create_index("chat_id", unique=True),
@@ -2234,7 +2228,7 @@ def private_chat_type_value(message: Message) -> str:
 
 
 async def _track_bot_user_from_message_impl(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
-    """Implementasi internal tracking user â€” dijalankan sebagai background task."""
+    """Implementasi internal tracking user — dijalankan sebagai background task."""
     if private_chat_type_value(message) != "private":
         return
     user = getattr(message, "from_user", None)
@@ -2271,7 +2265,7 @@ def track_bot_user_from_message(message: Message, bot_doc: Dict[str, Any], bot_o
 
 
 async def _track_bot_user_from_callback_impl(callback: CallbackQuery, bot_doc: Dict[str, Any], bot_object_id: str):
-    """Implementasi internal tracking user dari callback â€” background task."""
+    """Implementasi internal tracking user dari callback — background task."""
     user = getattr(callback, "from_user", None)
     if not user or not getattr(user, "id", None):
         return
@@ -2297,7 +2291,7 @@ async def _track_bot_user_from_callback_impl(callback: CallbackQuery, bot_doc: D
 
 
 def track_bot_user_from_callback(callback: CallbackQuery, bot_doc: Dict[str, Any], bot_object_id: str):
-    """Track user dari callback query â€” background task agar tidak blocking."""
+    """Track user dari callback query — background task agar tidak blocking."""
     asyncio.create_task(_track_bot_user_from_callback_impl(callback, bot_doc, bot_object_id))
 
 
@@ -2427,7 +2421,7 @@ def build_bcast_progress_text(total: int, sent: int, failed: int, blocked: int, 
     done = sent + failed
     percent = int((done / total) * 100) if total else 0
     return (
-        f"ðŸ“£ <b>Broadcast {status}</b>\n\n"
+        f"📣 <b>Broadcast {status}</b>\n\n"
         f"Total: <b>{total}</b> user\n"
         f"Berjalan: <b>{done}/{total}</b> ({percent}%)\n"
         f"Sukses: <b>{sent}</b>\n"
@@ -2860,10 +2854,10 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
     global_source_key = f"cp_global:{message.chat.id}:{message.message_id}"
     existing_claim = await db.content_plan_queue.find_one({"global_source_key": global_source_key})
     if existing_claim:
-        # Media sudah diklaim oleh plan lain â€” skip
+        # Media sudah diklaim oleh plan lain — skip
         return
 
-    # Cari plan yang source channel-nya match â€” ambil yang antrian-nya paling sedikit (load balancing)
+    # Cari plan yang source channel-nya match — ambil yang antrian-nya paling sedikit (load balancing)
     plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
     matching_plans: List[Dict[str, Any]] = []
 
@@ -3059,7 +3053,7 @@ async def run_auto_content_job(
                 with suppress(Exception):
                     await bot.send_message(
                         int(owner_id),
-                        f"âš ï¸ <b>Stok konten habis</b>\n\n"
+                        f"⚠️ <b>Stok konten habis</b>\n\n"
                         f"Bot @{bot_username} tidak ada konten baru di antrian hari ini.\n"
                         f"Tambahkan media ke source channel agar auto-post bisa jalan besok.",
                         parse_mode="html",
@@ -3173,7 +3167,7 @@ async def run_auto_content_job(
                 send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                 await bot.send_animation(distribution_chat_id, file_id, caption=send_caption, reply_markup=post_reply_markup)
             elif file_id:
-                # Sticker, voice, video_note â€” kirim media lalu kirim caption terpisah
+                # Sticker, voice, video_note — kirim media lalu kirim caption terpisah
                 if content_type == "sticker":
                     await bot.send_sticker(distribution_chat_id, file_id, reply_markup=post_reply_markup)
                 elif content_type == "voice":
@@ -3219,7 +3213,7 @@ async def run_auto_content_job(
 
     # Kirim summary ke owner jika dipanggil dari command
     summary_text = (
-        f"âœ… <b>Auto Content Selesai</b>\n\n"
+        f"✅ <b>Auto Content Selesai</b>\n\n"
         f"Total antrian: <b>{total}</b>\n"
         f"Berhasil: <b>{posted}</b>\n"
         f"Gagal: <b>{failed}</b>\n"
@@ -3234,7 +3228,7 @@ async def run_auto_content_job(
 
 
 # =========================
-# CONTENT PLAN â€” BOT CHAIN
+# CONTENT PLAN — BOT CHAIN
 # =========================
 
 async def generate_chain_links(
@@ -3284,7 +3278,7 @@ async def generate_chain_links(
         is_deepest = (i == 0)
 
         if is_deepest:
-            # Bot terdalam â€” simpan media asli
+            # Bot terdalam — simpan media asli
             item_content_type = file_info.get("content_type", "text")
             item_file_id = file_info.get("file_id")
             item_text = text
@@ -3314,7 +3308,7 @@ async def generate_chain_links(
                 except (TelegramAPIError, Exception) as exc:
                     logger.warning("Chain: gagal copy ke storage bot terdalam: %s", exc)
         else:
-            # Bot lainnya â€” isi konten dengan link dari bot sebelumnya
+            # Bot lainnya — isi konten dengan link dari bot sebelumnya
             item_content_type = "text"
             item_file_id = None
             item_text = prev_link  # link bot sebelumnya
@@ -3533,7 +3527,7 @@ async def run_content_plan_job(
                     # Pakai thumbnail+caption dari pool
                     post_title = str(thumb_pair.get("caption") or title)
                     thumb_file_id = thumb_pair.get("file_id")
-                    # Cek sisa stok â€” alert kalau hampir habis
+                    # Cek sisa stok — alert kalau hampir habis
                     if index == 1:
                         remaining = await db.content_thumbnails.count_documents({"plan_id": plan_id, "used": False, "file_id": {"$ne": ""}})
                         if remaining <= 5 and remaining > 0:
@@ -3542,13 +3536,13 @@ async def run_content_plan_job(
                                 with suppress(TelegramAPIError):
                                     await outer_bot.send_message(
                                         owner_id_notify,
-                                        f"ðŸ“‰ <b>Thumbnail hampir habis!</b>\n\n"
+                                        f"📉 <b>Thumbnail hampir habis!</b>\n\n"
                                         f"Plan: <b>{plan.get('name', '')}</b>\n"
                                         f"Sisa: <b>{remaining}</b> thumbnail tersedia.\n"
                                         f"Upload lagi di panel sebelum habis.",
                                     )
                 else:
-                    # Pool habis â€” fallback ke caption dari media asli, tanpa thumbnail
+                    # Pool habis — fallback ke caption dari media asli, tanpa thumbnail
                     post_title = title
                     thumb_file_id = None
                     # Kirim notifikasi ke owner bahwa pool habis
@@ -3558,7 +3552,7 @@ async def run_content_plan_job(
                             with suppress(TelegramAPIError):
                                 await outer_bot.send_message(
                                     owner_id_notify,
-                                    f"âš ï¸ <b>Pool thumbnail habis!</b>\n\n"
+                                    f"⚠️ <b>Pool thumbnail habis!</b>\n\n"
                                     f"Plan: <b>{plan.get('name', '')}</b>\n"
                                     f"Upload thumbnail+caption baru di panel website.\n\n"
                                     f"Konten tetap dipost tanpa thumbnail (teks saja).",
@@ -3591,7 +3585,7 @@ async def run_content_plan_job(
                 # yang memang harus bisa di-forward/disebar. protect_content hanya berlaku
                 # untuk konten asli yang dikirim ke user lewat link FSub, bukan post promo ini.
                 if thumb_file_id:
-                    # Ada thumbnail dari pool â†’ kirim sebagai foto + caption
+                    # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                     await outer_bot.send_photo(
                         distribution_chat_id, thumb_file_id,
@@ -3599,7 +3593,7 @@ async def run_content_plan_job(
                         reply_markup=post_reply_markup,
                     )
                 else:
-                    # Tidak ada thumbnail â†’ kirim teks saja
+                    # Tidak ada thumbnail → kirim teks saja
                     await outer_bot.send_message(
                         distribution_chat_id, post_caption,
                         reply_markup=post_reply_markup,
@@ -3644,7 +3638,7 @@ async def run_content_plan_job(
     )
 
     summary = (
-        f"âœ… <b>Buat Konten Selesai</b> â€” {plan.get('name', '')}\n\n"
+        f"✅ <b>Buat Konten Selesai</b> — {plan.get('name', '')}\n\n"
         f"Total: <b>{total}</b> | Berhasil: <b>{posted}</b> | Gagal: <b>{failed}</b>"
     )
     logger.debug("Content plan job done: plan=%s trigger=%s total=%s posted=%s failed=%s", plan_id, trigger, total, posted, failed)
@@ -3972,7 +3966,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             with suppress(TelegramAPIError):
                 await callback.bot.send_message(
                     chat_id=callback.from_user.id,
-                    text="âœ… Verifikasi berhasil. Silakan klik link lagi untuk menerima konten.",
+                    text="✅ Verifikasi berhasil. Silakan klik link lagi untuk menerima konten.",
                 )
 
     @router.chat_member()
@@ -4021,7 +4015,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
         lock_key = f"get:{bot_object_id}"
         if not await try_acquire_operation_lock(lock_key):
-            await message.answer("â³ /get untuk bot ini sedang diproses. Tunggu sampai file sebelumnya selesai dikirim.")
+            await message.answer("⏳ /get untuk bot ini sedang diproses. Tunggu sampai file sebelumnya selesai dikirim.")
             return
         try:
             await send_links_txt_file(message, bot_doc, bot_object_id)
@@ -4090,7 +4084,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             await message.answer(
                 "Kirim template caption custom setelah /setcaption.\n\n"
                 "Contoh:\n"
-                "<code>/setcaption ðŸ”¥ Halo {mention}\nKlik tombol di bawah untuk info lain.\nbutton: Channel | https://t.me/channel</code>\n\n"
+                "<code>/setcaption 🔥 Halo {mention}\nKlik tombol di bawah untuk info lain.\nbutton: Channel | https://t.me/channel</code>\n\n"
                 "Placeholder: <code>{mention}</code>, <code>{first_name}</code>, <code>{username}</code>, <code>{bot_name}</code>, <code>{code}</code>, <code>{link}</code>"
             )
             return
@@ -4109,7 +4103,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         )
         invalidate_bot_cache(bot_doc["_id"])
         await message.answer(
-            "âœ… Caption custom media disimpan.\n"
+            "✅ Caption custom media disimpan.\n"
             "Caption ini dipakai untuk media yang <b>tidak punya caption</b>.\n"
             f"Button: <b>{preview.get('button_count', 0)}</b>"
         )
@@ -4133,7 +4127,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
         if len(body) > 3500:
             body = body[:3500] + "..."
-        await message.answer("ðŸ“Œ <b>Caption custom media aktif:</b>\n\n" + html.escape(body))
+        await message.answer("📌 <b>Caption custom media aktif:</b>\n\n" + html.escape(body))
 
     @router.message(Command("delcaption"))
     async def on_delete_media_caption(message: Message):
@@ -4153,7 +4147,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             {"$unset": {"media_caption_template": ""}, "$set": {"updated_at": now_utc()}},
         )
         invalidate_bot_cache(bot_doc["_id"])
-        await message.answer("âœ… Caption custom media dimatikan.")
+        await message.answer("✅ Caption custom media dimatikan.")
 
     @router.message(Command("autocontent"))
     async def on_auto_content_command(message: Message):
@@ -4172,14 +4166,14 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         auto_config = bot_doc.get("auto_content") or {}
         if not auto_config.get("enabled", False):
             await message.answer(
-                "âŒ Auto Content belum diaktifkan.\n\n"
+                "❌ Auto Content belum diaktifkan.\n\n"
                 "Set Channel Sumber dan Channel Distribusi dari panel website, lalu aktifkan fitur Auto Content."
             )
             return
 
         distribution = auto_config.get("distribution_channel") or {}
         if not distribution.get("chat_id"):
-            await message.answer("âŒ Channel Distribusi belum diset. Atur dari panel website.")
+            await message.answer("❌ Channel Distribusi belum diset. Atur dari panel website.")
             return
 
         # Parse batch limit dari argumen command: /autocontent 10
@@ -4193,13 +4187,13 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         queue_count = await db.auto_content_queue.count_documents({"bot_object_id": bot_object_id, "processed": False})
         if queue_count == 0:
             await message.answer(
-                "â„¹ï¸ Tidak ada konten baru di antrian.\n\n"
+                "ℹ️ Tidak ada konten baru di antrian.\n\n"
                 "Upload media ke Channel Sumber dulu, lalu jalankan /autocontent lagi."
             )
             return
 
         progress_msg = await message.answer(
-            f"â³ Memproses auto content...\n"
+            f"⏳ Memproses auto content...\n"
             f"Antrian: <b>{queue_count}</b> media\n"
             f"Batch limit: <b>{batch_limit_override or auto_config.get('batch_limit') or runtime_int('auto_content_batch_limit')}</b>"
         )
@@ -4217,7 +4211,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             except Exception as exc:
                 logger.exception("Auto content manual trigger error: %s", exc)
                 with suppress(TelegramAPIError):
-                    await message.answer(f"âŒ Auto content gagal: {str(exc)[:200]}")
+                    await message.answer(f"❌ Auto content gagal: {str(exc)[:200]}")
 
         asyncio.create_task(_run())
 
@@ -4226,10 +4220,10 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         """Trigger manual Content Plan via command.
 
         Format:
-          /buatkonten                  â†’ tampil daftar plan tersedia
-          /buatkonten [jumlah] [nama]  â†’ buat N konten dari plan bernama X
-          /buatkonten 1 list           â†’ buat 1 konten dari plan "list"
-          /buatkonten 5 vip            â†’ buat 5 konten dari plan "vip"
+          /buatkonten                  → tampil daftar plan tersedia
+          /buatkonten [jumlah] [nama]  → buat N konten dari plan bernama X
+          /buatkonten 1 list           → buat 1 konten dari plan "list"
+          /buatkonten 5 vip            → buat 5 konten dari plan "vip"
         """
         bot_doc = await get_cached_bot_doc(bot_object_id)
         if not bot_doc:
@@ -4247,12 +4241,12 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             return
 
         args = (message.text or "").split(maxsplit=2)
-        # /buatkonten tanpa argumen â†’ tampil daftar plan
+        # /buatkonten tanpa argumen → tampil daftar plan
         if len(args) < 3:
             plans = await db.content_plans.find({"enabled": True}).to_list(length=50)
             if not plans:
                 await message.answer(
-                    "â„¹ï¸ Belum ada Folder Konten yang aktif.\n\n"
+                    "ℹ️ Belum ada Folder Konten yang aktif.\n\n"
                     "Buat folder di panel website terlebih dahulu.\n\n"
                     "Format command:\n"
                     "<code>/buatkonten [jumlah] [nama_folder]</code>\n"
@@ -4267,15 +4261,15 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 chain_len = len(p.get("bot_chain") or [])
                 thumb_total = await db.content_thumbnails.count_documents({"plan_id": pid})
                 thumb_available = await db.content_thumbnails.count_documents({"plan_id": pid, "used": False, "file_id": {"$ne": ""}})
-                thumb_warning = " âš ï¸ HABIS" if thumb_total > 0 and thumb_available == 0 else ""
+                thumb_warning = " ⚠️ HABIS" if thumb_total > 0 and thumb_available == 0 else ""
                 plan_lines.append(
-                    f"â€¢ <b>{p.get('name', '')}</b>\n"
-                    f"  ðŸ“¦ {q} media | ðŸ”— {chain_len} bot\n"
-                    f"  ðŸ–¼ Thumbnail: {thumb_available}/{thumb_total}{thumb_warning}"
+                    f"• <b>{p.get('name', '')}</b>\n"
+                    f"  📦 {q} media | 🔗 {chain_len} bot\n"
+                    f"  🖼 Thumbnail: {thumb_available}/{thumb_total}{thumb_warning}"
                 )
             plan_list = "\n\n".join(plan_lines)
             await message.answer(
-                f"ðŸ“‹ <b>Buat Konten â€” Folder Tersedia:</b>\n\n{plan_list}\n\n"
+                f"📋 <b>Buat Konten — Folder Tersedia:</b>\n\n{plan_list}\n\n"
                 f"Format: <code>/buatkonten [jumlah] [folder1] [folder2] ...</code>\n"
                 f"Contoh 1: <code>/buatkonten 1 LIST1</code>\n"
                 f"Contoh multi: <code>/buatkonten 1 LIST1 LIST2 LIST3</code>"
@@ -4290,7 +4284,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             batch_limit = max(1, min(int(batch_str), 500))
         except ValueError:
             await message.answer(
-                "âŒ Format salah.\n\n"
+                "❌ Format salah.\n\n"
                 "Format: <code>/buatkonten [jumlah] [plan1] [plan2] ...</code>\n"
                 "Contoh: <code>/buatkonten 1 LIST1 LIST2 LIST3</code>"
             )
@@ -4322,9 +4316,9 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
 
         if not found_plans:
             plans_all = await db.content_plans.find({"enabled": True}, {"name": 1}).to_list(length=50)
-            plan_names_list = ", ".join([f"<code>{p.get('name', '')}</code>" for p in plans_all]) or "â€”"
+            plan_names_list = ", ".join([f"<code>{p.get('name', '')}</code>" for p in plans_all]) or "—"
             await message.answer(
-                f"âŒ Tidak ada plan yang ditemukan.\n\n"
+                f"❌ Tidak ada plan yang ditemukan.\n\n"
                 f"Plan tersedia: {plan_names_list}"
             )
             return
@@ -4333,13 +4327,13 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         plan_info_lines = []
         for p in found_plans:
             q = await db.content_plan_queue.count_documents({"plan_id": str(p["_id"]), "processed": False})
-            plan_info_lines.append(f"â€¢ <b>{p.get('name')}</b> â€” {q} antrian | {len(p.get('bot_chain', []))} bot chain")
+            plan_info_lines.append(f"• <b>{p.get('name')}</b> — {q} antrian | {len(p.get('bot_chain', []))} bot chain")
 
         progress_text = (
-            f"â³ Memproses <b>{len(found_plans)} Folder</b>..."
+            f"⏳ Memproses <b>{len(found_plans)} Folder</b>..."
         )
         if not_found_names:
-            progress_text += f"\n\nâš ï¸ Tidak ditemukan: {', '.join(not_found_names)}"
+            progress_text += f"\n\n⚠️ Tidak ditemukan: {', '.join(not_found_names)}"
         await message.answer(progress_text)
 
         # Jalankan semua plan secara berurutan
@@ -4349,7 +4343,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                 plan_id = str(plan["_id"])
                 queue_count = await db.content_plan_queue.count_documents({"plan_id": plan_id, "processed": False})
                 if queue_count == 0:
-                    results_summary.append(f"â­ <b>{plan.get('name')}</b> â€” antrian kosong, dilewati")
+                    results_summary.append(f"⏭ <b>{plan.get('name')}</b> — antrian kosong, dilewati")
                     continue
                 actual_batch = min(batch_limit, queue_count)
                 try:
@@ -4361,17 +4355,17 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
                     posted = result.get("total_posted", 0)
                     failed = result.get("total_failed", 0)
                     error_detail = result.get("last_error", "")
-                    line = f"âœ… <b>{plan.get('name')}</b> â€” {posted} berhasil, {failed} gagal"
+                    line = f"✅ <b>{plan.get('name')}</b> — {posted} berhasil, {failed} gagal"
                     if failed and error_detail:
-                        line += f"\n   âš ï¸ <code>{error_detail[:150]}</code>"
+                        line += f"\n   ⚠️ <code>{error_detail[:150]}</code>"
                     results_summary.append(line)
                 except Exception as exc:
                     logger.error("buatkonten job exception: plan=%s error=%s", plan.get("name"), exc, exc_info=True)
-                    results_summary.append(f"âŒ <b>{plan.get('name')}</b> â€” {str(exc)[:150]}")
+                    results_summary.append(f"❌ <b>{plan.get('name')}</b> — {str(exc)[:150]}")
                 await asyncio.sleep(1)
 
             # Kirim summary akhir
-            summary = "ðŸ“Š <b>Hasil Buat Konten:</b>\n\n" + "\n".join(results_summary)
+            summary = "📊 <b>Hasil Buat Konten:</b>\n\n" + "\n".join(results_summary)
             with suppress(TelegramAPIError):
                 await message.answer(summary)
 
@@ -4416,7 +4410,7 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
 
         lock_key = f"bcast:{bot_object_id}"
         if not await try_acquire_operation_lock(lock_key):
-            await message.answer("â³ Broadcast untuk bot ini sedang berjalan. Tunggu sampai broadcast sebelumnya selesai.")
+            await message.answer("⏳ Broadcast untuk bot ini sedang berjalan. Tunggu sampai broadcast sebelumnya selesai.")
             return
 
         progress_msg = await message.answer(
@@ -4460,11 +4454,11 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
 
         bot_username = str(bot_doc.get("username") or "").lstrip("@")
         text = (
-            f"ðŸ‘¥ <b>Statistik User</b> â€” @{bot_username}\n"
-            f"â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”â”\n\n"
-            f"ðŸ“Š Total user: <b>{total_users}</b>\n"
-            f"âœ… Aktif: <b>{active_users}</b>\n"
-            f"ðŸš« Blocked bot: <b>{blocked_users}</b>\n"
+            f"👥 <b>Statistik User</b> — @{bot_username}\n"
+            f"━━━━━━━━━━━━━━━━━━━━\n\n"
+            f"📊 Total user: <b>{total_users}</b>\n"
+            f"✅ Aktif: <b>{active_users}</b>\n"
+            f"🚫 Blocked bot: <b>{blocked_users}</b>\n"
         )
         await message.answer(text)
 
@@ -4552,9 +4546,9 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
             source_check = await inspect_content_source_chain(message)
             if not source_check.get("ok"):
                 blocked_links = source_check.get("blocked", []) or []
-                blocked_text = "\n".join(f"â€¢ <code>{item}</code>" for item in blocked_links[:10])
+                blocked_text = "\n".join(f"• <code>{item}</code>" for item in blocked_links[:10])
                 if not blocked_text:
-                    blocked_text = "â€¢ <code>source chain external</code>"
+                    blocked_text = "• <code>source chain external</code>"
                 await message.answer(
                     render_custom_text(
                         bot_doc,
@@ -4903,7 +4897,7 @@ async def on_startup():
         try:
             await asyncio.wait_for(start_bot_runner(bot_doc), timeout=30)
         except asyncio.TimeoutError:
-            logger.error("Timeout auto-start bot %s (30s) â€” skipping", bot_doc.get("username", bot_doc["_id"]))
+            logger.error("Timeout auto-start bot %s (30s) — skipping", bot_doc.get("username", bot_doc["_id"]))
             await db.bots.update_one(
                 {"_id": bot_doc["_id"]},
                 {"$set": {"is_running": False, "last_error": "Startup timeout 30s", "updated_at": now_utc()}},
@@ -5385,7 +5379,7 @@ async def get_bot_group(group_id: str, _: bool = Depends(require_admin), __=Depe
 
 @app.put("/api/bot-groups/{group_id}")
 async def update_bot_group(group_id: str, payload: BotGroupRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Update nama dan default settings group. Kalau storage_channel berubah, sync ke semua bot di group."""
+    """Update nama dan default settings group."""
     try:
         oid = ObjectId(group_id)
     except Exception:
@@ -5393,36 +5387,16 @@ async def update_bot_group(group_id: str, payload: BotGroupRequest, _: bool = De
     group = await db.bot_groups.find_one({"_id": oid})
     if not group:
         raise HTTPException(status_code=404, detail="Group tidak ditemukan")
-
-    new_channels = payload.default_channels or group.get("default_channels", {})
-    old_channels = group.get("default_channels", {})
-
     updates = {
         "name": str(payload.name).strip()[:50],
         "default_settings": payload.default_settings or group.get("default_settings", {}),
-        "default_channels": new_channels,
+        "default_channels": payload.default_channels or group.get("default_channels", {}),
         "default_auto_content": payload.default_auto_content or group.get("default_auto_content", {}),
         "updated_at": now_utc(),
     }
     await db.bot_groups.update_one({"_id": oid}, {"$set": updates})
-
-    # Auto-sync: kalau storage_channel atau required_channels berubah, update semua bot di group
-    sync_fields: Dict[str, Any] = {}
-    if new_channels.get("storage_channel") and new_channels.get("storage_channel") != old_channels.get("storage_channel"):
-        sync_fields["storage_channel"] = new_channels["storage_channel"]
-    if new_channels.get("required_channels") and new_channels.get("required_channels") != old_channels.get("required_channels"):
-        sync_fields["required_channels"] = new_channels["required_channels"]
-    if sync_fields:
-        sync_fields["updated_at"] = now_utc()
-        await db.bots.update_many({"group_id": group_id}, {"$set": sync_fields})
-
     saved = await db.bot_groups.find_one({"_id": oid})
-    synced = len(sync_fields) - 1 if "updated_at" in sync_fields else 0  # -1 karena updated_at bukan channel field
-    msg = "Group diperbarui."
-    if synced > 0:
-        bot_count = await db.bots.count_documents({"group_id": group_id})
-        msg += f" Channel disync ke {bot_count} bot."
-    return {"message": msg, "group": serialize_doc(saved)}
+    return {"message": "Group diperbarui.", "group": serialize_doc(saved)}
 
 
 @app.delete("/api/bot-groups/{group_id}")
@@ -5436,71 +5410,6 @@ async def delete_bot_group(group_id: str, _: bool = Depends(require_admin), __=D
     # Lepas bot dari group (set group_id = None)
     await db.bots.update_many({"group_id": group_id}, {"$unset": {"group_id": 1}})
     return {"message": "Group dihapus. Bot tetap ada tapi tidak tergabung group manapun."}
-
-
-@app.post("/api/bot-groups/{group_id}/storage-channel")
-async def set_group_storage_channel(group_id: str, payload: ChannelRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Set Channel Database untuk seluruh toko. Otomatis sync ke semua bot di toko ini."""
-    try:
-        oid = ObjectId(group_id)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Group ID tidak valid")
-    group = await db.bot_groups.find_one({"_id": oid})
-    if not group:
-        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
-
-    # Resolve channel menggunakan salah satu bot di group (untuk validasi)
-    sample_bot_doc = await db.bots.find_one({"group_id": group_id})
-    if not sample_bot_doc:
-        raise HTTPException(status_code=400, detail="Tidak ada bot di toko ini. Tambah bot dulu.")
-
-    temp_bot = await get_bot_instance(sample_bot_doc)
-    try:
-        channel = await resolve_storage_channel_pending(payload.channel, temp_bot)
-    finally:
-        with suppress(Exception):
-            await temp_bot.session.close()
-
-    # Update group default_channels
-    default_channels = group.get("default_channels") or {}
-    default_channels["storage_channel"] = channel
-    await db.bot_groups.update_one({"_id": oid}, {"$set": {"default_channels": default_channels, "updated_at": now_utc()}})
-
-    # Sync ke semua bot di group
-    result = await db.bots.update_many({"group_id": group_id}, {"$set": {"storage_channel": channel, "updated_at": now_utc()}})
-    return {
-        "message": f"Channel Database diset untuk toko '{group['name']}' dan disync ke {result.modified_count} bot.",
-        "channel": channel,
-        "synced_bots": result.modified_count,
-    }
-
-
-@app.post("/api/bot-groups/{group_id}/required-channels")
-async def set_group_required_channels(group_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Set Channel Wajib Join untuk seluruh toko. Otomatis sync ke semua bot."""
-    try:
-        oid = ObjectId(group_id)
-    except Exception:
-        raise HTTPException(status_code=400, detail="Group ID tidak valid")
-    group = await db.bot_groups.find_one({"_id": oid})
-    if not group:
-        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
-
-    body = await request.json()
-    channels = body.get("channels", [])
-
-    # Update group default_channels
-    default_channels = group.get("default_channels") or {}
-    default_channels["required_channels"] = channels
-    await db.bot_groups.update_one({"_id": oid}, {"$set": {"default_channels": default_channels, "updated_at": now_utc()}})
-
-    # Sync ke semua bot di group
-    result = await db.bots.update_many({"group_id": group_id}, {"$set": {"required_channels": channels, "updated_at": now_utc()}})
-    return {
-        "message": f"Channel Wajib Join diset untuk toko dan disync ke {result.modified_count} bot.",
-        "channels": channels,
-        "synced_bots": result.modified_count,
-    }
 
 
 @app.post("/api/bot-groups/{group_id}/add-bot")
@@ -5518,7 +5427,7 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     # Cek apakah bot sudah terdaftar (gunakan token_hash untuk match)
     existing = await db.bots.find_one({"token_hash": token_hash(token)})
     if existing:
-        # Bot sudah ada â€” pindahkan ke group ini + apply default settings
+        # Bot sudah ada — pindahkan ke group ini + apply default settings
         update_fields: Dict[str, Any] = {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}
         default_settings = group.get("default_settings") or {}
         default_channels = group.get("default_channels") or {}
@@ -5534,7 +5443,7 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
         invalidate_bot_cache(existing["_id"])
         return {"message": f"Bot @{existing.get('username', '?')} ditambahkan ke group '{group['name']}'.", "bot_id": str(existing["_id"]), "bot": serialize_doc(existing)}
 
-    # Bot baru â€” register + apply default settings
+    # Bot baru — register + apply default settings
     try:
         temp_bot = Bot(token, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
         me = await temp_bot.get_me()
@@ -5612,7 +5521,7 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
             invalidate_bot_cache(existing_final["_id"])
             return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}'.", "bot_id": str(existing_final["_id"]), "bot": serialize_doc(existing_final)}
 
-        # Absolute fallback â€” seharusnya tidak pernah sampai sini
+        # Absolute fallback — seharusnya tidak pernah sampai sini
         return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}'.", "bot_id": ""}
     saved = await db.bots.find_one({"_id": inserted.inserted_id})
     return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot_id": str(inserted.inserted_id), "bot": serialize_doc(saved)}
@@ -6119,7 +6028,7 @@ async def list_content_plans(group_id: Optional[str] = None, _: bool = Depends(r
 @app.post("/api/content-plans")
 async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
     """Buat content plan baru."""
-    # Validasi bot chain â€” semua bot harus terdaftar di panel
+    # Validasi bot chain — semua bot harus terdaftar di panel
     for bot_oid_str in payload.bot_chain:
         try:
             oid = ObjectId(bot_oid_str)
@@ -6601,7 +6510,7 @@ async def pair_photos_with_captions(plan_id: str, request: Request, _: bool = De
             for i, (fdata, caption_doc) in enumerate(zip(file_data_list, unpaired)):
                 try:
                     photo_file = BufferedInputFile(fdata["content"], filename=fdata["filename"])
-                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="ðŸ–¼")
+                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="🖼")
                     if msg.photo:
                         await db.content_thumbnails.update_one(
                             {"_id": caption_doc["_id"]},
@@ -6758,7 +6667,7 @@ async def pair_zip_with_captions(plan_id: str, request: Request, _: bool = Depen
             for i, (img, caption_doc) in enumerate(zip(images_data, unpaired)):
                 try:
                     photo_file = BufferedInputFile(img["content"], filename=img["filename"])
-                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="ðŸ–¼")
+                    msg = await bot.send_photo(chat_id=owner_id, photo=photo_file, caption="🖼")
                     if msg.photo:
                         await db.content_thumbnails.update_one(
                             {"_id": caption_doc["_id"]},
@@ -6843,7 +6752,7 @@ async def upload_thumbnail_to_bot(request: Request, _: bool = Depends(require_ad
     - file: foto file (multipart)
     - bot_id: (opsional) bot_object_id yang dipakai untuk upload. Kalau kosong, pakai bot pertama yang running.
 
-    Return: { file_id: "..." } â€” file_id ini yang disimpan di thumbnail pair.
+    Return: { file_id: "..." } — file_id ini yang disimpan di thumbnail pair.
     """
     from fastapi import UploadFile, File as FastAPIFile
     import io
@@ -6873,7 +6782,7 @@ async def upload_thumbnail_to_bot(request: Request, _: bool = Depends(require_ad
     if not bot_doc or not bot_doc.get("token"):
         raise HTTPException(status_code=400, detail="Tidak ada bot aktif untuk upload. Start minimal 1 bot dulu.")
 
-    # Upload foto ke Telegram via bot â†’ dapat file_id
+    # Upload foto ke Telegram via bot → dapat file_id
     bot = Bot(bot_doc["token"], default=DefaultBotProperties(parse_mode=ParseMode.HTML))
     try:
         # Kirim ke Saved Messages bot (chat_id = bot_id)
@@ -6886,11 +6795,11 @@ async def upload_thumbnail_to_bot(request: Request, _: bool = Depends(require_ad
         msg = await bot.send_photo(
             chat_id=owner_id,
             photo=photo_file,
-            caption="ðŸ–¼ Thumbnail uploaded via panel",
+            caption="🖼 Thumbnail uploaded via panel",
         )
 
         if not msg.photo:
-            raise HTTPException(status_code=500, detail="Upload gagal â€” tidak ada foto di response.")
+            raise HTTPException(status_code=500, detail="Upload gagal — tidak ada foto di response.")
 
         file_id = msg.photo[-1].file_id
 
@@ -7173,7 +7082,7 @@ async def _barter_scheduler():
                     recap_done = bool(flag)
 
                 if not recap_done:
-                    # Cek apakah ada list barter hari ini â€” kalau kosong, skip rekap
+                    # Cek apakah ada list barter hari ini — kalau kosong, skip rekap
                     has_lists = False
                     if db is not None:
                         has_lists = bool(await db.barter_lists.find_one({"date": today}))
