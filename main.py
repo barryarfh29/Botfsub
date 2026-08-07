@@ -5360,7 +5360,7 @@ async def get_bot_group(group_id: str, _: bool = Depends(require_admin), __=Depe
 
 @app.put("/api/bot-groups/{group_id}")
 async def update_bot_group(group_id: str, payload: BotGroupRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
-    """Update nama dan default settings group."""
+    """Update nama dan default settings group. Kalau storage_channel berubah, sync ke semua bot di group."""
     try:
         oid = ObjectId(group_id)
     except Exception:
@@ -5368,16 +5368,36 @@ async def update_bot_group(group_id: str, payload: BotGroupRequest, _: bool = De
     group = await db.bot_groups.find_one({"_id": oid})
     if not group:
         raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+
+    new_channels = payload.default_channels or group.get("default_channels", {})
+    old_channels = group.get("default_channels", {})
+
     updates = {
         "name": str(payload.name).strip()[:50],
         "default_settings": payload.default_settings or group.get("default_settings", {}),
-        "default_channels": payload.default_channels or group.get("default_channels", {}),
+        "default_channels": new_channels,
         "default_auto_content": payload.default_auto_content or group.get("default_auto_content", {}),
         "updated_at": now_utc(),
     }
     await db.bot_groups.update_one({"_id": oid}, {"$set": updates})
+
+    # Auto-sync: kalau storage_channel atau required_channels berubah, update semua bot di group
+    sync_fields: Dict[str, Any] = {}
+    if new_channels.get("storage_channel") and new_channels.get("storage_channel") != old_channels.get("storage_channel"):
+        sync_fields["storage_channel"] = new_channels["storage_channel"]
+    if new_channels.get("required_channels") and new_channels.get("required_channels") != old_channels.get("required_channels"):
+        sync_fields["required_channels"] = new_channels["required_channels"]
+    if sync_fields:
+        sync_fields["updated_at"] = now_utc()
+        await db.bots.update_many({"group_id": group_id}, {"$set": sync_fields})
+
     saved = await db.bot_groups.find_one({"_id": oid})
-    return {"message": "Group diperbarui.", "group": serialize_doc(saved)}
+    synced = len(sync_fields) - 1 if "updated_at" in sync_fields else 0  # -1 karena updated_at bukan channel field
+    msg = "Group diperbarui."
+    if synced > 0:
+        bot_count = await db.bots.count_documents({"group_id": group_id})
+        msg += f" Channel disync ke {bot_count} bot."
+    return {"message": msg, "group": serialize_doc(saved)}
 
 
 @app.delete("/api/bot-groups/{group_id}")
@@ -5391,6 +5411,71 @@ async def delete_bot_group(group_id: str, _: bool = Depends(require_admin), __=D
     # Lepas bot dari group (set group_id = None)
     await db.bots.update_many({"group_id": group_id}, {"$unset": {"group_id": 1}})
     return {"message": "Group dihapus. Bot tetap ada tapi tidak tergabung group manapun."}
+
+
+@app.post("/api/bot-groups/{group_id}/storage-channel")
+async def set_group_storage_channel(group_id: str, payload: ChannelRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Set Channel Database untuk seluruh toko. Otomatis sync ke semua bot di toko ini."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+
+    # Resolve channel menggunakan salah satu bot di group (untuk validasi)
+    sample_bot_doc = await db.bots.find_one({"group_id": group_id})
+    if not sample_bot_doc:
+        raise HTTPException(status_code=400, detail="Tidak ada bot di toko ini. Tambah bot dulu.")
+
+    temp_bot = await get_bot_instance(sample_bot_doc)
+    try:
+        channel = await resolve_storage_channel_pending(payload.channel, temp_bot)
+    finally:
+        with suppress(Exception):
+            await temp_bot.session.close()
+
+    # Update group default_channels
+    default_channels = group.get("default_channels") or {}
+    default_channels["storage_channel"] = channel
+    await db.bot_groups.update_one({"_id": oid}, {"$set": {"default_channels": default_channels, "updated_at": now_utc()}})
+
+    # Sync ke semua bot di group
+    result = await db.bots.update_many({"group_id": group_id}, {"$set": {"storage_channel": channel, "updated_at": now_utc()}})
+    return {
+        "message": f"Channel Database diset untuk toko '{group['name']}' dan disync ke {result.modified_count} bot.",
+        "channel": channel,
+        "synced_bots": result.modified_count,
+    }
+
+
+@app.post("/api/bot-groups/{group_id}/required-channels")
+async def set_group_required_channels(group_id: str, request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Set Channel Wajib Join untuk seluruh toko. Otomatis sync ke semua bot."""
+    try:
+        oid = ObjectId(group_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Group ID tidak valid")
+    group = await db.bot_groups.find_one({"_id": oid})
+    if not group:
+        raise HTTPException(status_code=404, detail="Group tidak ditemukan")
+
+    body = await request.json()
+    channels = body.get("channels", [])
+
+    # Update group default_channels
+    default_channels = group.get("default_channels") or {}
+    default_channels["required_channels"] = channels
+    await db.bot_groups.update_one({"_id": oid}, {"$set": {"default_channels": default_channels, "updated_at": now_utc()}})
+
+    # Sync ke semua bot di group
+    result = await db.bots.update_many({"group_id": group_id}, {"$set": {"required_channels": channels, "updated_at": now_utc()}})
+    return {
+        "message": f"Channel Wajib Join diset untuk toko dan disync ke {result.modified_count} bot.",
+        "channels": channels,
+        "synced_bots": result.modified_count,
+    }
 
 
 @app.post("/api/bot-groups/{group_id}/add-bot")
