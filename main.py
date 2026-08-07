@@ -529,6 +529,9 @@ class ContentPlanRequest(BaseModel):
     batch_limit: Optional[int] = None
     schedule_hour: Optional[int] = None
     schedule_minute: Optional[int] = None
+    # Multi-schedule: list jadwal posting per hari. Format: [{"hour": 6, "minute": 0, "batch": 1}, ...]
+    # Kalau diisi, override schedule_hour/schedule_minute/batch_limit tunggal.
+    schedules: Optional[List[Dict[str, Any]]] = None
     caption_template: Optional[str] = None
     footer_text: Optional[str] = None
     recycle_thumbnails: Optional[bool] = None  # Kalau True, thumbnail yang habis akan dipakai ulang dari awal
@@ -3624,7 +3627,12 @@ async def run_content_plan_job(
 
 
 async def _content_plan_scheduler():
-    """Background scheduler: jalankan content plan harian sesuai jadwal masing-masing."""
+    """Background scheduler: jalankan content plan sesuai jadwal masing-masing.
+
+    Support multi-schedule: kalau plan punya field 'schedules' (list),
+    setiap entry dijalankan di jam masing-masing dengan batch sendiri.
+    Kalau 'schedules' kosong, fallback ke schedule_hour/schedule_minute tunggal.
+    """
     while True:
         try:
             if db is None:
@@ -3637,31 +3645,57 @@ async def _content_plan_scheduler():
             plans = await db.content_plans.find({"enabled": True}).to_list(length=100)
             for plan in plans:
                 plan_id = str(plan["_id"])
-                target_hour = plan.get("schedule_hour")
-                target_minute = plan.get("schedule_minute")
-                # Fallback ke global setting hanya kalau field benar-benar None
-                if target_hour is None:
-                    target_hour = runtime_int("auto_content_hour")
-                if target_minute is None:
-                    target_minute = runtime_int("auto_content_minute")
-                target_hour = int(target_hour)
-                target_minute = int(target_minute)
+                schedules = plan.get("schedules") or []
 
-                if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
-                    flag_id = f"cp_{plan_id}_{today}"
-                    flag = await db.auto_content_flags.find_one({"_id": flag_id})
-                    if not flag:
-                        logger.info("Content plan scheduler: running plan '%s'", plan.get("name"))
-                        try:
-                            await run_content_plan_job(plan, trigger="scheduled")
-                        except Exception as exc:
-                            logger.exception("Content plan scheduler error: plan=%s error=%s", plan_id, exc)
-                        await db.auto_content_flags.update_one(
-                            {"_id": flag_id},
-                            {"$set": {"done": True, "at": now_utc()}},
-                            upsert=True,
-                        )
-                        await asyncio.sleep(2)
+                if schedules:
+                    # Multi-schedule mode
+                    for idx, sched in enumerate(schedules):
+                        target_hour = int(sched.get("hour", 6))
+                        target_minute = int(sched.get("minute", 0))
+                        sched_batch = int(sched.get("batch", 1))
+
+                        if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                            flag_id = f"cp_{plan_id}_{today}_s{idx}"
+                            flag = await db.auto_content_flags.find_one({"_id": flag_id})
+                            if not flag:
+                                logger.info("Content plan scheduler: running plan '%s' schedule #%d (%02d:%02d batch=%d)",
+                                            plan.get("name"), idx, target_hour, target_minute, sched_batch)
+                                try:
+                                    await run_content_plan_job(plan, trigger="scheduled", batch_limit_override=sched_batch)
+                                except Exception as exc:
+                                    logger.exception("Content plan scheduler error: plan=%s schedule=%d error=%s", plan_id, idx, exc)
+                                await db.auto_content_flags.update_one(
+                                    {"_id": flag_id},
+                                    {"$set": {"done": True, "at": now_utc()}},
+                                    upsert=True,
+                                )
+                                await asyncio.sleep(2)
+                else:
+                    # Single schedule (legacy/fallback)
+                    target_hour = plan.get("schedule_hour")
+                    target_minute = plan.get("schedule_minute")
+                    if target_hour is None:
+                        target_hour = runtime_int("auto_content_hour")
+                    if target_minute is None:
+                        target_minute = runtime_int("auto_content_minute")
+                    target_hour = int(target_hour)
+                    target_minute = int(target_minute)
+
+                    if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                        flag_id = f"cp_{plan_id}_{today}"
+                        flag = await db.auto_content_flags.find_one({"_id": flag_id})
+                        if not flag:
+                            logger.info("Content plan scheduler: running plan '%s'", plan.get("name"))
+                            try:
+                                await run_content_plan_job(plan, trigger="scheduled")
+                            except Exception as exc:
+                                logger.exception("Content plan scheduler error: plan=%s error=%s", plan_id, exc)
+                            await db.auto_content_flags.update_one(
+                                {"_id": flag_id},
+                                {"$set": {"done": True, "at": now_utc()}},
+                                upsert=True,
+                            )
+                            await asyncio.sleep(2)
 
             await asyncio.sleep(60)
 
@@ -6014,6 +6048,7 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "batch_limit": max(1, min(payload.batch_limit or runtime_int("auto_content_batch_limit"), 500)),
         "schedule_hour": payload.schedule_hour if payload.schedule_hour is not None else runtime_int("auto_content_hour"),
         "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
+        "schedules": payload.schedules or [],  # Multi-schedule: [{"hour": 6, "minute": 0, "batch": 1}, ...]
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else False,
@@ -6084,6 +6119,7 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "batch_limit": max(1, min(payload.batch_limit or runtime_int("auto_content_batch_limit"), 500)),
         "schedule_hour": payload.schedule_hour if payload.schedule_hour is not None else runtime_int("auto_content_hour"),
         "schedule_minute": payload.schedule_minute if payload.schedule_minute is not None else runtime_int("auto_content_minute"),
+        "schedules": payload.schedules if payload.schedules is not None else plan.get("schedules", []),
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else bool(plan.get("recycle_thumbnails", False)),
