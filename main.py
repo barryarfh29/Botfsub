@@ -537,6 +537,7 @@ class ContentPlanRequest(BaseModel):
     recycle_thumbnails: Optional[bool] = None  # Kalau True, thumbnail yang habis akan dipakai ulang dari awal
     buttons: Optional[List[Dict[str, str]]] = None  # Colored buttons: [{"text": "Label", "url": "https://...", "style": "success"}]
     use_rich_message: Optional[bool] = None  # Kalau True, post distribusi pakai sendRichMessage (support colored buttons)
+    rich_message_template: Optional[str] = None  # HTML template untuk Rich Message body
     enabled: bool = True
 
 
@@ -3638,7 +3639,16 @@ async def run_content_plan_job(
 
                 if plan_use_rich and plan_buttons:
                     # Mode Rich Message: kirim via sendRichMessage dengan colored buttons
-                    rich_html = f"<b>{post_caption}</b>" if not post_caption.startswith("<") else post_caption
+                    # Pakai rich_message_template kalau ada, fallback ke post_caption
+                    rich_template = str(plan.get("rich_message_template") or "").strip()
+                    if rich_template:
+                        # Render variabel di template HTML
+                        rich_html = rich_template
+                        for k, v in values.items():
+                            rich_html = rich_html.replace("{" + k + "}", str(v))
+                        rich_html = re.sub(r"\n{3,}", "\n\n", rich_html).strip()
+                    else:
+                        rich_html = f"<b>{post_caption}</b>" if not post_caption.startswith("<") else post_caption
                     rich_result = await send_rich_message(
                         outer_bot_doc["token"],
                         distribution_chat_id,
@@ -6150,6 +6160,7 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else False,
         "buttons": payload.buttons or [],
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else False,
+        "rich_message_template": (str(payload.rich_message_template or "").strip())[:5000],
         "enabled": payload.enabled,
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -6223,6 +6234,7 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else bool(plan.get("recycle_thumbnails", False)),
         "buttons": payload.buttons if payload.buttons is not None else plan.get("buttons", []),
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else bool(plan.get("use_rich_message", False)),
+        "rich_message_template": (str(payload.rich_message_template).strip())[:5000] if payload.rich_message_template is not None else plan.get("rich_message_template", ""),
         "enabled": payload.enabled,
         "updated_at": now_utc(),
     }
