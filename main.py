@@ -535,6 +535,8 @@ class ContentPlanRequest(BaseModel):
     caption_template: Optional[str] = None
     footer_text: Optional[str] = None
     recycle_thumbnails: Optional[bool] = None  # Kalau True, thumbnail yang habis akan dipakai ulang dari awal
+    buttons: Optional[List[Dict[str, str]]] = None  # Colored buttons: [{"text": "Label", "url": "https://...", "style": "success"}]
+    use_rich_message: Optional[bool] = None  # Kalau True, post distribusi pakai sendRichMessage (support colored buttons)
     enabled: bool = True
 
 
@@ -1032,6 +1034,51 @@ def safe_storage_channel(bot_doc: Dict[str, Any]) -> Dict[str, Any]:
         except ValueError:
             return {"input": value, "title": value.lstrip("@"), "ok": False}
     return {}
+
+
+async def send_rich_message(bot_token: str, chat_id, html: str, buttons: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
+    """Kirim Rich Message ke channel via Bot API sendRichMessage.
+
+    Support colored buttons: style bisa "success" (hijau), "danger" (merah), "primary" (biru).
+    Fallback ke send_message biasa kalau sendRichMessage gagal.
+    """
+    import urllib.request
+    import urllib.error
+
+    url = f"https://api.telegram.org/bot{bot_token}/sendRichMessage"
+    payload: Dict[str, Any] = {
+        "chat_id": chat_id,
+        "rich_message": {"html": html},
+    }
+
+    if buttons:
+        rows = []
+        for i in range(0, len(buttons), 2):
+            row = []
+            for btn in buttons[i:i + 2]:
+                btn_obj: Dict[str, str] = {"text": str(btn.get("text", "")), "url": str(btn.get("url", ""))}
+                if btn.get("style"):
+                    btn_obj["style"] = str(btn["style"])
+                row.append(btn_obj)
+            rows.append(row)
+        payload["reply_markup"] = {"inline_keyboard": rows}
+
+    import json as _json
+    data = _json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+
+    loop = asyncio.get_event_loop()
+    try:
+        resp = await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=30))
+        body = resp.read().decode("utf-8")
+        return _json.loads(body)
+    except urllib.error.HTTPError as e:
+        error_body = e.read().decode("utf-8") if e.fp else ""
+        logger.warning("sendRichMessage error %s: %s", e.code, error_body[:200])
+        return {"ok": False, "error_code": e.code, "description": error_body}
+    except Exception as e:
+        logger.warning("sendRichMessage exception: %s", e)
+        return {"ok": False, "description": str(e)}
 
 
 def normalize_channel_input(value: str) -> str:
@@ -3584,7 +3631,37 @@ async def run_content_plan_job(
                 # Catatan: post di Channel Distribusi adalah post promo (thumbnail + link)
                 # yang memang harus bisa di-forward/disebar. protect_content hanya berlaku
                 # untuk konten asli yang dikirim ke user lewat link FSub, bukan post promo ini.
-                if thumb_file_id:
+
+                # Cek apakah plan pakai Rich Message (colored buttons)
+                plan_buttons = plan.get("buttons") or []
+                plan_use_rich = bool(plan.get("use_rich_message", False))
+
+                if plan_use_rich and plan_buttons:
+                    # Mode Rich Message: kirim via sendRichMessage dengan colored buttons
+                    rich_html = f"<b>{post_caption}</b>" if not post_caption.startswith("<") else post_caption
+                    rich_result = await send_rich_message(
+                        outer_bot_doc["token"],
+                        distribution_chat_id,
+                        rich_html,
+                        plan_buttons,
+                    )
+                    if not rich_result.get("ok"):
+                        # Fallback ke send biasa kalau rich message gagal
+                        logger.warning("sendRichMessage failed, fallback to normal: %s", rich_result.get("description", "")[:100])
+                        if thumb_file_id:
+                            send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
+                            await outer_bot.send_photo(
+                                distribution_chat_id, thumb_file_id,
+                                caption=send_caption,
+                                reply_markup=post_reply_markup,
+                            )
+                        else:
+                            await outer_bot.send_message(
+                                distribution_chat_id, post_caption,
+                                reply_markup=post_reply_markup,
+                                disable_web_page_preview=True,
+                            )
+                elif thumb_file_id:
                     # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                     await outer_bot.send_photo(
@@ -6071,6 +6148,8 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else False,
+        "buttons": payload.buttons or [],
+        "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else False,
         "enabled": payload.enabled,
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -6142,6 +6221,8 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "caption_template": (str(payload.caption_template or DEFAULT_AUTO_CONTENT_CAPTION).strip())[:3000],
         "footer_text": (str(payload.footer_text or "").strip())[:1000],
         "recycle_thumbnails": bool(payload.recycle_thumbnails) if payload.recycle_thumbnails is not None else bool(plan.get("recycle_thumbnails", False)),
+        "buttons": payload.buttons if payload.buttons is not None else plan.get("buttons", []),
+        "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else bool(plan.get("use_rich_message", False)),
         "enabled": payload.enabled,
         "updated_at": now_utc(),
     }
