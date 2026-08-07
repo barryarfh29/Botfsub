@@ -5853,7 +5853,7 @@ async def validate_bot(bot_id: str, _: bool = Depends(require_admin), __=Depends
             await db.bots.update_one({"_id": bot_doc["_id"]}, {"$set": {**update_fields, "validation_ok": False}})
             return result
 
-        storage = bot_doc.get("storage_channel")
+        storage = safe_storage_channel(bot_doc)
         if storage and (storage.get("input") or storage.get("chat_id")):
             storage_input = storage.get("input") or str(storage.get("chat_id"))
             checked_storage = await resolve_storage_channel_pending(storage_input, temp_bot)
