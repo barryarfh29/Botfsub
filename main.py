@@ -4946,8 +4946,10 @@ async def login(payload: LoginRequest):
 
 
 @app.get("/api/dashboard")
-async def dashboard(request: Request, _: bool = Depends(require_admin), __=Depends(require_db)):
-    group_id = get_group_id_from_request(request)
+async def dashboard(request: Request, group_id: Optional[str] = None, _: bool = Depends(require_admin), __=Depends(require_db)):
+    # Prioritas: query param group_id, lalu header x-group-id
+    if not group_id:
+        group_id = get_group_id_from_request(request)
     bot_query = {"group_id": group_id} if group_id else {}
     bots = await db.bots.find(bot_query).sort("created_at", -1).to_list(length=100)
 
@@ -5055,7 +5057,8 @@ async def save_global_runtime(payload: GlobalRuntimeSettingsRequest, _: bool = D
 
 
 @app.get("/api/template-presets")
-async def list_template_presets(_: bool = Depends(require_admin), __=Depends(require_db)):
+async def list_template_presets(group_id: Optional[str] = None, _: bool = Depends(require_admin), __=Depends(require_db)):
+    # Template presets bersifat global (shared antar toko), group_id diabaikan tapi diterima agar frontend tidak error
     presets = await db.template_presets.find({}).sort("updated_at", -1).to_list(length=200)
     return {"presets": [serialize_template_preset(preset) for preset in presets]}
 
@@ -5904,9 +5907,18 @@ async def validate_auto_content(bot_id: str, _: bool = Depends(require_admin), _
 # =========================
 
 @app.get("/api/content-plans")
-async def list_content_plans(_: bool = Depends(require_admin), __=Depends(require_db)):
-    """List semua content plan."""
+async def list_content_plans(group_id: Optional[str] = None, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """List content plan. Kalau group_id dikirim, filter hanya plan yang bot chain-nya ada di group tersebut."""
     plans = await db.content_plans.find({}).sort("created_at", -1).to_list(length=200)
+
+    # Filter per group: hanya tampilkan plan yang bot terluar (index -1) ada di group ini
+    if group_id:
+        group_bot_ids = set()
+        group_bots = await db.bots.find({"group_id": group_id}, {"_id": 1}).to_list(length=200)
+        for b in group_bots:
+            group_bot_ids.add(str(b["_id"]))
+        plans = [p for p in plans if p.get("bot_chain") and p["bot_chain"][-1] in group_bot_ids]
+
     # Tambah queue count per plan
     result = []
     for plan in plans:
@@ -5915,8 +5927,9 @@ async def list_content_plans(_: bool = Depends(require_admin), __=Depends(requir
         serialized = serialize_doc(plan)
         serialized["queue_count"] = queue_count
         result.append(serialized)
-    # Ambil semua bot terdaftar untuk keperluan select di frontend
-    bots = await db.bots.find({}, {"_id": 1, "username": 1, "first_name": 1, "bot_id": 1}).to_list(length=100)
+    # Ambil bot (filter per group juga)
+    bot_query = {"group_id": group_id} if group_id else {}
+    bots = await db.bots.find(bot_query, {"_id": 1, "username": 1, "first_name": 1, "bot_id": 1}).to_list(length=100)
     return {
         "plans": result,
         "bots": [serialize_doc(b) for b in bots],
