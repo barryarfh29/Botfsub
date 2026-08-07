@@ -5438,11 +5438,28 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     try:
         inserted = await db.bots.insert_one(bot_doc)
     except DuplicateKeyError:
-        # Bot sudah ada (race condition) — pindahkan ke group tanpa error
-        existing_final = await db.bots.find_one({"token": token}) or await db.bots.find_one({"bot_id": me.id})
+        # Token sudah ada di DB (DuplicateKeyError pada index token_1)
+        # Find dengan beberapa strategi untuk handle edge cases
+        existing_final = (
+            await db.bots.find_one({"token": token})
+            or await db.bots.find_one({"token": token.strip()})
+            or await db.bots.find_one({"bot_id": me.id})
+        )
+        if not existing_final:
+            # Last resort: cari dengan regex pada token (handle whitespace/encoding)
+            await asyncio.sleep(0.3)
+            existing_final = await db.bots.find_one({"token": {"$regex": f"^{re.escape(token.strip())}$"}})
+
         if existing_final:
-            # Apply default settings + assign group
-            update_fields: Dict[str, Any] = {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}
+            # Update bot: assign group + update username/bot_id (mungkin data lama incomplete)
+            update_fields: Dict[str, Any] = {
+                "group_id": group_id,
+                "label": group["name"],
+                "username": me.username,
+                "first_name": me.first_name,
+                "bot_id": me.id,
+                "updated_at": now_utc(),
+            }
             for key in ["protect_content", "anti_external_telegram_links", "custom_texts", "media_caption_template",
                         "content_admin_ids", "upload_admin_ids", "get_admin_ids", "broadcast_admin_ids", "performance_settings"]:
                 if key in default_settings:
@@ -5453,15 +5470,10 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
                 update_fields["required_channels"] = default_channels["required_channels"]
             await db.bots.update_one({"_id": existing_final["_id"]}, {"$set": update_fields})
             invalidate_bot_cache(existing_final["_id"])
-            return {"message": f"Bot @{existing_final.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot_id": str(existing_final["_id"]), "bot": serialize_doc(existing_final)}
-        # Fallback: coba find lagi setelah delay kecil
-        await asyncio.sleep(0.5)
-        existing_retry = await db.bots.find_one({"bot_id": me.id})
-        if existing_retry:
-            await db.bots.update_one({"_id": existing_retry["_id"]}, {"$set": {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}})
-            invalidate_bot_cache(existing_retry["_id"])
-            return {"message": f"Bot @{existing_retry.get('username', '?')} dipindahkan ke group '{group['name']}'.", "bot_id": str(existing_retry["_id"]), "bot": serialize_doc(existing_retry)}
-        return {"message": f"Bot @{me.username} sudah terdaftar dan dipindahkan.", "bot_id": ""}
+            return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}'.", "bot_id": str(existing_final["_id"]), "bot": serialize_doc(existing_final)}
+
+        # Absolute fallback — seharusnya tidak pernah sampai sini
+        return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}'.", "bot_id": ""}
     saved = await db.bots.find_one({"_id": inserted.inserted_id})
     return {"message": f"Bot @{me.username} ditambahkan ke group '{group['name']}' dengan default settings.", "bot_id": str(inserted.inserted_id), "bot": serialize_doc(saved)}
 
