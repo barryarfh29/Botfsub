@@ -5371,8 +5371,8 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
         raise HTTPException(status_code=404, detail="Group tidak ditemukan")
 
     token = payload.token.strip()
-    # Cek apakah bot sudah terdaftar
-    existing = await db.bots.find_one({"token": token})
+    # Cek apakah bot sudah terdaftar (gunakan token_hash untuk match)
+    existing = await db.bots.find_one({"token_hash": token_hash(token)})
     if existing:
         # Bot sudah ada — pindahkan ke group ini + apply default settings
         update_fields: Dict[str, Any] = {"group_id": group_id, "label": group["name"], "updated_at": now_utc()}
@@ -5411,6 +5411,7 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
 
     bot_doc = {
         "token": token,
+        "token_hash": token_hash(token),
         "bot_id": me.id,
         "username": me.username,
         "first_name": me.first_name,
@@ -5438,17 +5439,12 @@ async def add_bot_to_group(group_id: str, payload: BotGroupAddBotRequest, _: boo
     try:
         inserted = await db.bots.insert_one(bot_doc)
     except DuplicateKeyError:
-        # Token sudah ada di DB (DuplicateKeyError pada index token_1)
-        # Find dengan beberapa strategi untuk handle edge cases
+        # Token sudah ada di DB (DuplicateKeyError pada index token_hash)
         existing_final = (
-            await db.bots.find_one({"token": token})
-            or await db.bots.find_one({"token": token.strip()})
+            await db.bots.find_one({"token_hash": token_hash(token)})
             or await db.bots.find_one({"bot_id": me.id})
+            or await db.bots.find_one({"token": token})
         )
-        if not existing_final:
-            # Last resort: cari dengan regex pada token (handle whitespace/encoding)
-            await asyncio.sleep(0.3)
-            existing_final = await db.bots.find_one({"token": {"$regex": f"^{re.escape(token.strip())}$"}})
 
         if existing_final:
             # Update bot: assign group + update username/bot_id (mungkin data lama incomplete)
