@@ -3662,7 +3662,7 @@ async def run_content_plan_job(
                 # Render caption untuk post distribusi
                 rendered_caption = caption_template
                 values = {
-                    "title": post_title,
+                    "title": post_title.replace("\n", "<br>") if plan.get("use_rich_message") else post_title,
                     "link": public_link,
                     "code": chain_result["chain"][-1]["code"] if chain_result["chain"] else "",
                     "footer": footer_text,
