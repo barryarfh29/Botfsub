@@ -22,6 +22,7 @@ from bson import ObjectId
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+from fastapi.staticfiles import StaticFiles
 from motor.motor_asyncio import AsyncIOMotorClient
 from pydantic import BaseModel, Field
 from pymongo import ReturnDocument
@@ -146,6 +147,13 @@ if TELEGRAM_API_ID and TELEGRAM_API_HASH and db is not None:
     barter_checker = BarterChecker(TELEGRAM_API_ID, TELEGRAM_API_HASH, db)
 
 app = FastAPI(title="BotFsub", version="2.28.0-cors-safe")
+
+# Static files: serve thumbnail uploads untuk Rich Message
+UPLOADS_DIR = os.getenv("UPLOADS_DIR", "uploads")
+THUMBNAILS_DIR = os.path.join(UPLOADS_DIR, "thumbnails")
+os.makedirs(THUMBNAILS_DIR, exist_ok=True)
+app.mount("/uploads", StaticFiles(directory=UPLOADS_DIR), name="uploads")
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=PUBLIC_API_ORIGINS,
@@ -1080,6 +1088,51 @@ async def send_rich_message(bot_token: str, chat_id, html: str, buttons: Optiona
     except Exception as e:
         logger.warning("sendRichMessage exception: %s", e)
         return {"ok": False, "description": str(e)}
+
+
+async def download_telegram_file_to_local(bot_token: str, file_id: str) -> Optional[str]:
+    """Download file dari Telegram via file_id, simpan ke /uploads/thumbnails/.
+
+    Return: path relatif yang bisa diakses via URL publik (misal 'thumbnails/abc123.jpg').
+    Return None kalau gagal.
+    """
+    import urllib.request
+    import urllib.error
+    import json as _json
+
+    # Step 1: getFile untuk dapat file_path
+    url = f"https://api.telegram.org/bot{bot_token}/getFile"
+    payload = _json.dumps({"file_id": file_id}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, headers={"Content-Type": "application/json"})
+
+    loop = asyncio.get_event_loop()
+    try:
+        resp = await loop.run_in_executor(None, lambda: urllib.request.urlopen(req, timeout=15))
+        result = _json.loads(resp.read().decode("utf-8"))
+        if not result.get("ok"):
+            return None
+        file_path = result["result"]["file_path"]
+    except Exception as e:
+        logger.warning("getFile failed for %s: %s", file_id, e)
+        return None
+
+    # Step 2: Download file content
+    download_url = f"https://api.telegram.org/file/bot{bot_token}/{file_path}"
+    try:
+        resp = await loop.run_in_executor(None, lambda: urllib.request.urlopen(download_url, timeout=30))
+        file_data = resp.read()
+    except Exception as e:
+        logger.warning("Download telegram file failed: %s", e)
+        return None
+
+    # Step 3: Simpan lokal
+    ext = os.path.splitext(file_path)[-1] or ".jpg"
+    local_filename = f"{secrets.token_hex(12)}{ext}"
+    local_path = os.path.join(THUMBNAILS_DIR, local_filename)
+    with open(local_path, "wb") as f:
+        f.write(file_data)
+
+    return f"thumbnails/{local_filename}"
 
 
 def normalize_channel_input(value: str) -> str:
@@ -3641,14 +3694,27 @@ async def run_content_plan_job(
                     # Mode Rich Message: kirim via sendRichMessage dengan colored buttons
                     # Pakai rich_message_template kalau ada, fallback ke post_caption
                     rich_template = str(plan.get("rich_message_template") or "").strip()
+
+                    # Download thumbnail ke lokal untuk embed di Rich Message
+                    photo_html = ""
+                    if thumb_file_id:
+                        local_path = await download_telegram_file_to_local(outer_bot_doc["token"], thumb_file_id)
+                        if local_path:
+                            photo_url = f"{WEBHOOK_BASE_URL}/uploads/{local_path}"
+                            photo_html = f'<img src="{photo_url}"/>'
+
                     if rich_template:
                         # Render variabel di template HTML
                         rich_html = rich_template
                         for k, v in values.items():
                             rich_html = rich_html.replace("{" + k + "}", str(v))
+                        # Tambah foto di awal kalau ada
+                        if photo_html and "<img" not in rich_html:
+                            rich_html = photo_html + "\n" + rich_html
                         rich_html = re.sub(r"\n{3,}", "\n\n", rich_html).strip()
                     else:
-                        rich_html = f"<b>{post_caption}</b>" if not post_caption.startswith("<") else post_caption
+                        rich_html = photo_html + "\n" + (f"<b>{post_caption}</b>" if not post_caption.startswith("<") else post_caption)
+                        rich_html = rich_html.strip()
                     rich_result = await send_rich_message(
                         outer_bot_doc["token"],
                         distribution_chat_id,
