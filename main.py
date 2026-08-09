@@ -546,6 +546,9 @@ class ContentPlanRequest(BaseModel):
     buttons: Optional[List[Dict[str, str]]] = None  # Colored buttons: [{"text": "Label", "url": "https://...", "style": "success"}]
     use_rich_message: Optional[bool] = None  # Kalau True, post distribusi pakai sendRichMessage (support colored buttons)
     rich_message_template: Optional[str] = None  # HTML template untuk Rich Message body
+    # Multi-channel distribusi: setiap channel bisa punya caption/buttons sendiri
+    # Format: [{"chat_id": "-100xxx", "rich_message_template": "...", "buttons": [...]}]
+    distribution_channels: Optional[List[Dict[str, Any]]] = None
     enabled: bool = True
 
 
@@ -3536,9 +3539,15 @@ async def run_content_plan_job(
     caption_template = str(plan.get("caption_template") or DEFAULT_AUTO_CONTENT_CAPTION).strip()
     footer_text = str(plan.get("footer_text") or "").strip()
 
+    # Multi-channel distribusi
+    multi_channels = plan.get("distribution_channels") or []
+    # Kalau multi_channels ada, pakai itu. Kalau tidak, fallback ke single distribution_channel.
+    if not multi_channels and distribution_chat_id:
+        multi_channels = [{"chat_id": distribution_chat_id}]
+
     if not bot_chain:
         return {"ok": False, "error": "Bot chain kosong."}
-    if not distribution_chat_id:
+    if not multi_channels:
         return {"ok": False, "error": "Channel Distribusi belum diset."}
 
     # Bot terluar (index -1) dipakai untuk post ke distribusi
@@ -3589,6 +3598,14 @@ async def run_content_plan_job(
     try:
         for index, queue_item in enumerate(items, start=1):
             try:
+                # Round-robin: setiap item masuk ke channel berbeda
+                channel_idx = (index - 1) % len(multi_channels)
+                target_channel = multi_channels[channel_idx]
+                target_chat_id = target_channel.get("chat_id") or distribution_chat_id
+                # Per-channel overrides (kalau ada)
+                channel_rich_template = str(target_channel.get("rich_message_template") or "").strip()
+                channel_buttons = target_channel.get("buttons") or plan.get("buttons") or []
+
                 file_info = {
                     "content_type": queue_item.get("content_type"),
                     "file_id": queue_item.get("file_id"),
@@ -3687,13 +3704,17 @@ async def run_content_plan_job(
                 # untuk konten asli yang dikirim ke user lewat link FSub, bukan post promo ini.
 
                 # Cek apakah plan pakai Rich Message (colored buttons)
-                plan_buttons = plan.get("buttons") or []
+                # Pakai per-channel buttons/template kalau ada, fallback ke plan-level
+                active_buttons = channel_buttons if channel_buttons else (plan.get("buttons") or [])
                 plan_use_rich = bool(plan.get("use_rich_message", False))
+                active_rich_template = channel_rich_template if channel_rich_template else str(plan.get("rich_message_template") or "").strip()
+                # Pakai target_chat_id (bukan distribution_chat_id global)
+                active_chat_id = int(target_chat_id) if target_chat_id else distribution_chat_id
 
-                if plan_use_rich and plan_buttons:
+                if plan_use_rich and active_buttons:
                     # Mode Rich Message: kirim via sendRichMessage dengan colored buttons
-                    # Pakai rich_message_template kalau ada, fallback ke post_caption
-                    rich_template = str(plan.get("rich_message_template") or "").strip()
+                    # Pakai per-channel rich template kalau ada, fallback ke plan-level
+                    rich_template = active_rich_template
 
                     # Download thumbnail ke lokal untuk embed di Rich Message
                     photo_html = ""
@@ -3717,9 +3738,9 @@ async def run_content_plan_job(
                         rich_html = rich_html.strip()
                     rich_result = await send_rich_message(
                         outer_bot_doc["token"],
-                        distribution_chat_id,
+                        active_chat_id,
                         rich_html,
-                        plan_buttons,
+                        active_buttons,
                     )
                     if not rich_result.get("ok"):
                         # Fallback ke send biasa kalau rich message gagal
@@ -3727,13 +3748,13 @@ async def run_content_plan_job(
                         if thumb_file_id:
                             send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                             await outer_bot.send_photo(
-                                distribution_chat_id, thumb_file_id,
+                                active_chat_id, thumb_file_id,
                                 caption=send_caption,
                                 reply_markup=post_reply_markup,
                             )
                         else:
                             await outer_bot.send_message(
-                                distribution_chat_id, post_caption,
+                                active_chat_id, post_caption,
                                 reply_markup=post_reply_markup,
                                 disable_web_page_preview=True,
                             )
@@ -3741,14 +3762,14 @@ async def run_content_plan_job(
                     # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                     await outer_bot.send_photo(
-                        distribution_chat_id, thumb_file_id,
+                        active_chat_id, thumb_file_id,
                         caption=send_caption,
                         reply_markup=post_reply_markup,
                     )
                 else:
                     # Tidak ada thumbnail → kirim teks saja
                     await outer_bot.send_message(
-                        distribution_chat_id, post_caption,
+                        active_chat_id, post_caption,
                         reply_markup=post_reply_markup,
                         disable_web_page_preview=True,
                     )
@@ -6227,6 +6248,7 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "buttons": payload.buttons or [],
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else False,
         "rich_message_template": (str(payload.rich_message_template or "").strip())[:5000],
+        "distribution_channels": payload.distribution_channels or [],
         "enabled": payload.enabled,
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -6301,6 +6323,7 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "buttons": payload.buttons if payload.buttons is not None else plan.get("buttons", []),
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else bool(plan.get("use_rich_message", False)),
         "rich_message_template": (str(payload.rich_message_template).strip())[:5000] if payload.rich_message_template is not None else plan.get("rich_message_template", ""),
+        "distribution_channels": payload.distribution_channels if payload.distribution_channels is not None else plan.get("distribution_channels", []),
         "enabled": payload.enabled,
         "updated_at": now_utc(),
     }
