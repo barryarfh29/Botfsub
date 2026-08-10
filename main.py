@@ -3788,60 +3788,62 @@ async def run_content_plan_job(
                 mirror_channels = plan.get("mirror_channels") or []
                 if mirror_channels and thumb_file_id:
                     for mirror in mirror_channels:
-                        mirror_chat_id = mirror.get("chat_id")
-                        if not mirror_chat_id:
-                            continue
-                        try:
-                            mirror_chat_id = int(mirror_chat_id)
-                        except (ValueError, TypeError):
-                            continue
+                        # Support both: chat_id (singular) dan chat_ids (array)
+                        chat_ids_raw = mirror.get("chat_ids") or []
+                        if not chat_ids_raw and mirror.get("chat_id"):
+                            chat_ids_raw = [mirror.get("chat_id")]
 
                         mirror_buttons = mirror.get("buttons") or []
                         mirror_use_rich = bool(mirror.get("use_rich_message", False))
                         mirror_rich_template = str(mirror.get("rich_message_template") or "").strip()
                         mirror_caption_template = str(mirror.get("caption_template") or "").strip()
 
-                        # Render caption untuk mirror
-                        if mirror_use_rich and mirror_buttons:
-                            # Rich Message mode untuk mirror
-                            if mirror_rich_template:
-                                mirror_html = mirror_rich_template
-                                for k, v in values.items():
-                                    mirror_html = mirror_html.replace("{" + k + "}", str(v))
-                            else:
-                                mirror_html = f"<b>{post_title}</b>\n\n{public_link}"
+                        for raw_id in chat_ids_raw:
+                            try:
+                                mirror_chat_id = int(raw_id)
+                            except (ValueError, TypeError):
+                                continue
 
-                            # Download thumbnail (reuse jika sudah di-download tadi)
-                            mirror_photo_html = ""
-                            if thumb_file_id:
-                                # Reuse local_path dari download sebelumnya jika ada
-                                if 'local_path' in dir() and local_path:
-                                    mirror_photo_url = f"{WEBHOOK_BASE_URL}/uploads/{local_path}"
-                                    mirror_photo_html = f'<img src="{mirror_photo_url}"/>'
+                            # Render dan kirim per channel
+                            if mirror_use_rich and mirror_buttons:
+                                # Rich Message mode untuk mirror
+                                if mirror_rich_template:
+                                    mirror_html = mirror_rich_template
+                                    for k, v in values.items():
+                                        mirror_html = mirror_html.replace("{" + k + "}", str(v))
                                 else:
-                                    m_local = await download_telegram_file_to_local(outer_bot_doc["token"], thumb_file_id)
-                                    if m_local:
-                                        mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
+                                    mirror_html = f"<b>{post_title}</b>\n\n{public_link}"
 
-                            if mirror_photo_html and "<img" not in mirror_html:
-                                mirror_html = mirror_photo_html + "\n" + mirror_html
+                                # Download thumbnail (reuse jika sudah di-download tadi)
+                                mirror_photo_html = ""
+                                if thumb_file_id:
+                                    if 'local_path' in dir() and local_path:
+                                        mirror_photo_url = f"{WEBHOOK_BASE_URL}/uploads/{local_path}"
+                                        mirror_photo_html = f'<img src="{mirror_photo_url}"/>'
+                                    else:
+                                        m_local = await download_telegram_file_to_local(outer_bot_doc["token"], thumb_file_id)
+                                        if m_local:
+                                            mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
 
-                            with suppress(Exception):
-                                await send_rich_message(outer_bot_doc["token"], mirror_chat_id, mirror_html.strip(), mirror_buttons)
-                        else:
-                            # Mode biasa: send_photo dengan caption template
-                            if mirror_caption_template:
-                                m_caption = mirror_caption_template
-                                for k, v in values.items():
-                                    m_caption = m_caption.replace("{" + k + "}", str(v))
+                                if mirror_photo_html and "<img" not in mirror_html:
+                                    mirror_html = mirror_photo_html + "\n" + mirror_html
+
+                                with suppress(Exception):
+                                    await send_rich_message(outer_bot_doc["token"], mirror_chat_id, mirror_html.strip(), mirror_buttons)
                             else:
-                                m_caption = post_caption
+                                # Mode biasa: send_photo dengan caption template
+                                if mirror_caption_template:
+                                    m_caption = mirror_caption_template
+                                    for k, v in values.items():
+                                        m_caption = m_caption.replace("{" + k + "}", str(v))
+                                else:
+                                    m_caption = post_caption
 
-                            m_caption = m_caption[:1024]
-                            with suppress(Exception):
-                                await outer_bot.send_photo(mirror_chat_id, thumb_file_id, caption=m_caption)
+                                m_caption = m_caption[:1024]
+                                with suppress(Exception):
+                                    await outer_bot.send_photo(mirror_chat_id, thumb_file_id, caption=m_caption)
 
-                        await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
+                            await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
 
             except TelegramAPIError as exc:
                 failed += 1
