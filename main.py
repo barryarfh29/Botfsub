@@ -3566,12 +3566,15 @@ async def run_content_plan_job(
 
     batch_limit = batch_limit_override or plan.get("batch_limit") or runtime_int("auto_content_batch_limit")
     batch_limit = max(1, min(batch_limit, 500))
+    # Batch = per channel. Total media yang diambil = batch × jumlah channel.
+    num_channels = max(1, len(multi_channels))
+    total_batch = batch_limit * num_channels
     delay = runtime_float("auto_content_delay")
 
     # Ambil antrian yang belum diproses
     query = {"plan_id": plan_id, "processed": False}
-    cursor = db.content_plan_queue.find(query).sort("created_at", 1).limit(batch_limit)
-    items = await cursor.to_list(length=batch_limit)
+    cursor = db.content_plan_queue.find(query).sort("created_at", 1).limit(total_batch)
+    items = await cursor.to_list(length=total_batch)
 
     if not items:
         return {"ok": True, "message": "Tidak ada konten baru di antrian.", "total_processed": 0, "total_posted": 0, "total_failed": 0}
@@ -4930,12 +4933,23 @@ async def start_bot_runner(bot_doc: Dict[str, Any], request: Optional[Request] =
         webhook_url = build_webhook_url(bot_key)
 
         await bot.delete_webhook(drop_pending_updates=runtime_bool("webhook_drop_pending_updates"))
-        await bot.set_webhook(
-            url=webhook_url,
-            secret_token=secret,
-            drop_pending_updates=runtime_bool("webhook_drop_pending_updates"),
-            allowed_updates=dp.resolve_used_update_types(),
-        )
+        # Retry webhook set kalau kena flood
+        for _retry in range(5):
+            try:
+                await bot.set_webhook(
+                    url=webhook_url,
+                    secret_token=secret,
+                    drop_pending_updates=runtime_bool("webhook_drop_pending_updates"),
+                    allowed_updates=dp.resolve_used_update_types(),
+                )
+                break
+            except TelegramAPIError as exc:
+                if "retry after" in str(exc).lower() or "flood" in str(exc).lower():
+                    wait_seconds = 2 + _retry * 2
+                    logger.warning("SetWebhook flood for %s, waiting %ds...", bot_doc.get("username"), wait_seconds)
+                    await asyncio.sleep(wait_seconds)
+                else:
+                    raise
 
         await db.bots.update_one(
             {"_id": bot_doc["_id"]},
@@ -5084,7 +5098,11 @@ async def on_startup():
             )
 
     if running_bots:
-        await asyncio.gather(*[_safe_start(doc) for doc in running_bots])
+        # Start bots with delay to avoid Telegram SetWebhook flood
+        for i, doc in enumerate(running_bots):
+            await _safe_start(doc)
+            if i < len(running_bots) - 1:
+                await asyncio.sleep(1.5)  # 1.5 detik antar bot agar tidak flood
 
     # Start barter scheduler jika assistant dikonfigurasi
     global _barter_scheduler_task
