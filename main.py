@@ -3747,7 +3747,8 @@ async def run_content_plan_job(
                     )
                     if not rich_result.get("ok"):
                         # Fallback ke send biasa kalau rich message gagal
-                        logger.warning("sendRichMessage failed, fallback to normal: %s", rich_result.get("description", "")[:100])
+                        logger.error("sendRichMessage FAILED for channel %s (index %s): error_code=%s description=%s",
+                                     active_chat_id, index, rich_result.get("error_code"), rich_result.get("description", "")[:300])
                         if thumb_file_id:
                             send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
                             await outer_bot.send_photo(
