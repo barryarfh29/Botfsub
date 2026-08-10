@@ -3746,22 +3746,10 @@ async def run_content_plan_job(
                         active_buttons,
                     )
                     if not rich_result.get("ok"):
-                        # Fallback ke send biasa kalau rich message gagal
-                        logger.error("sendRichMessage FAILED for channel %s (index %s): error_code=%s description=%s",
-                                     active_chat_id, index, rich_result.get("error_code"), rich_result.get("description", "")[:300])
-                        if thumb_file_id:
-                            send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
-                            await outer_bot.send_photo(
-                                active_chat_id, thumb_file_id,
-                                caption=send_caption,
-                                reply_markup=post_reply_markup,
-                            )
-                        else:
-                            await outer_bot.send_message(
-                                active_chat_id, post_caption,
-                                reply_markup=post_reply_markup,
-                                disable_web_page_preview=True,
-                            )
+                        # SEMENTARA: tidak fallback, langsung raise agar error terlihat jelas di log
+                        error_detail = f"sendRichMessage FAILED: channel={active_chat_id} index={index} error_code={rich_result.get('error_code')} description={rich_result.get('description', '')[:500]}"
+                        logger.error(error_detail)
+                        raise TelegramAPIError(method="sendRichMessage", message=error_detail)
                 elif thumb_file_id:
                     # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
