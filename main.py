@@ -549,6 +549,9 @@ class ContentPlanRequest(BaseModel):
     # Multi-channel distribusi: setiap channel bisa punya caption/buttons sendiri
     # Format: [{"chat_id": "-100xxx", "rich_message_template": "...", "buttons": [...]}]
     distribution_channels: Optional[List[Dict[str, Any]]] = None
+    # Mirror channels: copy konten yang sama ke channel lain dengan caption berbeda
+    # Format: [{"chat_id": "-100xxx", "caption_template": "...", "buttons": [...], "use_rich_message": true, "rich_message_template": "..."}]
+    mirror_channels: Optional[List[Dict[str, Any]]] = None
     enabled: bool = True
 
 
@@ -3781,6 +3784,65 @@ async def run_content_plan_job(
                 posted += 1
                 logger.debug("Content plan posted: plan=%s index=%s/%s chain=%s public_link=%s", plan_id, index, total, len(bot_chain), public_link)
 
+                # === MIRROR: copy konten yang sama ke mirror channels ===
+                mirror_channels = plan.get("mirror_channels") or []
+                if mirror_channels and thumb_file_id:
+                    for mirror in mirror_channels:
+                        mirror_chat_id = mirror.get("chat_id")
+                        if not mirror_chat_id:
+                            continue
+                        try:
+                            mirror_chat_id = int(mirror_chat_id)
+                        except (ValueError, TypeError):
+                            continue
+
+                        mirror_buttons = mirror.get("buttons") or []
+                        mirror_use_rich = bool(mirror.get("use_rich_message", False))
+                        mirror_rich_template = str(mirror.get("rich_message_template") or "").strip()
+                        mirror_caption_template = str(mirror.get("caption_template") or "").strip()
+
+                        # Render caption untuk mirror
+                        if mirror_use_rich and mirror_buttons:
+                            # Rich Message mode untuk mirror
+                            if mirror_rich_template:
+                                mirror_html = mirror_rich_template
+                                for k, v in values.items():
+                                    mirror_html = mirror_html.replace("{" + k + "}", str(v))
+                            else:
+                                mirror_html = f"<b>{post_title}</b>\n\n{public_link}"
+
+                            # Download thumbnail (reuse jika sudah di-download tadi)
+                            mirror_photo_html = ""
+                            if thumb_file_id:
+                                # Reuse local_path dari download sebelumnya jika ada
+                                if 'local_path' in dir() and local_path:
+                                    mirror_photo_url = f"{WEBHOOK_BASE_URL}/uploads/{local_path}"
+                                    mirror_photo_html = f'<img src="{mirror_photo_url}"/>'
+                                else:
+                                    m_local = await download_telegram_file_to_local(outer_bot_doc["token"], thumb_file_id)
+                                    if m_local:
+                                        mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
+
+                            if mirror_photo_html and "<img" not in mirror_html:
+                                mirror_html = mirror_photo_html + "\n" + mirror_html
+
+                            with suppress(Exception):
+                                await send_rich_message(outer_bot_doc["token"], mirror_chat_id, mirror_html.strip(), mirror_buttons)
+                        else:
+                            # Mode biasa: send_photo dengan caption template
+                            if mirror_caption_template:
+                                m_caption = mirror_caption_template
+                                for k, v in values.items():
+                                    m_caption = m_caption.replace("{" + k + "}", str(v))
+                            else:
+                                m_caption = post_caption
+
+                            m_caption = m_caption[:1024]
+                            with suppress(Exception):
+                                await outer_bot.send_photo(mirror_chat_id, thumb_file_id, caption=m_caption)
+
+                        await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
+
             except TelegramAPIError as exc:
                 failed += 1
                 last_error = f"TelegramAPI: {exc}"
@@ -6268,6 +6330,7 @@ async def create_content_plan(payload: ContentPlanRequest, _: bool = Depends(req
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else False,
         "rich_message_template": (str(payload.rich_message_template or "").strip())[:5000],
         "distribution_channels": payload.distribution_channels or [],
+        "mirror_channels": payload.mirror_channels or [],
         "enabled": payload.enabled,
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -6343,6 +6406,7 @@ async def update_content_plan(plan_id: str, payload: ContentPlanRequest, _: bool
         "use_rich_message": bool(payload.use_rich_message) if payload.use_rich_message is not None else bool(plan.get("use_rich_message", False)),
         "rich_message_template": (str(payload.rich_message_template).strip())[:5000] if payload.rich_message_template is not None else plan.get("rich_message_template", ""),
         "distribution_channels": payload.distribution_channels if payload.distribution_channels is not None else plan.get("distribution_channels", []),
+        "mirror_channels": payload.mirror_channels if payload.mirror_channels is not None else plan.get("mirror_channels", []),
         "enabled": payload.enabled,
         "updated_at": now_utc(),
     }
