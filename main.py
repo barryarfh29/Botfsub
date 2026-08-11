@@ -30,15 +30,13 @@ from pymongo.errors import DuplicateKeyError
 
 from assistant import BarterChecker, is_barter_list_message, parse_barter_sections
 
-# v75: clean production logs.
-# Default ERROR agar EasyPanel hanya menampilkan error penting.
-# Aktivitas normal seperti /start, generate link, webhook set, dan background storage
-# dipindahkan ke logger.debug sehingga tidak memenuhi log walaupun LOG_LEVEL=INFO.
+# v76: improved logging — hide Telethon/asyncio noise, show real errors clearly.
 LOG_LEVEL = os.getenv("LOG_LEVEL", "ERROR").upper()
 LOG_LEVEL_VALUE = getattr(logging, LOG_LEVEL, logging.ERROR)
 logging.basicConfig(
     level=LOG_LEVEL_VALUE,
-    format="%(levelname)s:%(name)s:%(message)s",
+    format="%(asctime)s | %(levelname)-5s | %(name)s | %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
 )
 
 # Sembunyikan log rutin dari dependency. Error tetap muncul.
@@ -48,6 +46,21 @@ for _logger_name in [
     "aiogram.dispatcher",
 ]:
     logging.getLogger(_logger_name).setLevel(max(LOG_LEVEL_VALUE, logging.ERROR))
+
+# Telethon: sangat noisy (Task destroyed, Connection recv_loop, MTProtoSender).
+# Sembunyikan semua kecuali CRITICAL.
+for _logger_name in [
+    "telethon",
+    "telethon.network",
+    "telethon.client",
+    "telethon.extensions",
+    "telethon.network.mtprotosender",
+    "telethon.network.connection",
+]:
+    logging.getLogger(_logger_name).setLevel(logging.CRITICAL)
+
+# asyncio: "Task was destroyed but it is pending" — tidak berguna di production.
+logging.getLogger("asyncio").setLevel(logging.CRITICAL)
 
 # Uvicorn: tampilkan startup/shutdown info kalau LOG_LEVEL <= INFO
 for _logger_name in [
@@ -275,6 +288,22 @@ DEFAULT_AUTO_CONTENT_CAPTION = (
 DEFAULT_AUTO_CONTENT_FOOTER = ""
 DEFAULT_AUTO_CONTENT_TITLE = "🔗 Konten Baru"
 
+# =========================
+# AUTO CLEAR CHANNEL POSTS
+# =========================
+# Fitur auto-delete postingan di channel yang mengandung keyword tertentu (misal "casino").
+# Bot harus admin dengan izin Delete Messages di channel target.
+# SEMUA KONFIGURASI dilakukan dari WEBSITE (MongoDB) — tidak perlu set ENV apapun.
+# ENV di bawah hanya fallback opsional jika ingin hardcode dari server.
+AUTO_CLEAR_ENABLED = os.getenv("AUTO_CLEAR_ENABLED", "true").lower() in {"1", "true", "yes", "on"}
+AUTO_CLEAR_CHANNEL_IDS = [x.strip() for x in os.getenv("AUTO_CLEAR_CHANNEL_IDS", "").split(",") if x.strip()]
+AUTO_CLEAR_KEYWORDS = [x.strip().lower() for x in os.getenv("AUTO_CLEAR_KEYWORDS", "").split(",") if x.strip()]
+AUTO_CLEAR_HOUR = int(os.getenv("AUTO_CLEAR_HOUR", "0") or "0")  # Jam clear WIB (default 00:00)
+AUTO_CLEAR_MINUTE = int(os.getenv("AUTO_CLEAR_MINUTE", "0") or "0")
+AUTO_CLEAR_DELETE_DELAY = float(os.getenv("AUTO_CLEAR_DELETE_DELAY", "0.5") or "0.5")  # Delay antar delete agar tidak flood
+# Default keywords gambling jika user belum set custom keywords dari website
+DEFAULT_CLEAR_KEYWORDS = ["casino", "mega888", "918kiss", "pragmatic", "slot", "cuci", "deposit"]
+
 # Setting runtime global dari website. ENV tetap menjadi fallback awal saat deploy baru,
 # tetapi nilai operasional bisa diubah dari tab Global tanpa edit EasyPanel/VPS.
 PERFORMANCE_SETTING_KEYS = {
@@ -331,6 +360,9 @@ DEFAULT_GLOBAL_RUNTIME_SETTINGS = {
     "auto_content_minute": AUTO_CONTENT_MINUTE,
     "auto_content_batch_limit": AUTO_CONTENT_BATCH_LIMIT,
     "auto_content_delay": AUTO_CONTENT_DELAY,
+    "auto_clear_enabled": AUTO_CLEAR_ENABLED,
+    "auto_clear_hour": AUTO_CLEAR_HOUR,
+    "auto_clear_minute": AUTO_CLEAR_MINUTE,
 }
 GLOBAL_RUNTIME_SETTINGS: Dict[str, Any] = dict(DEFAULT_GLOBAL_RUNTIME_SETTINGS)
 bot_doc_cache: Dict[str, Dict[str, Any]] = {}
@@ -1655,6 +1687,10 @@ async def ensure_indexes():
         lambda: db.barter_content_links.create_index("link", unique=True),
         lambda: db.barter_content_links.create_index("created_at"),
         lambda: db.assistant_sessions.create_index("updated_at"),
+        # Auto Clear: track post gambling untuk dihapus otomatis
+        lambda: db.auto_clear_tracked.create_index("key", unique=True),
+        lambda: db.auto_clear_tracked.create_index([("date", 1), ("deleted", 1)]),
+        lambda: db.auto_clear_tracked.create_index("tracked_at"),
     ]:
         try:
             await _idx()
@@ -3026,6 +3062,245 @@ async def queue_content_plan_post(message: Message, bot_doc: Dict[str, Any], bot
             logger.debug("Content plan queued (exclusive): plan=%s source=%s message_id=%s", plan_id, message.chat.id, message.message_id)
     except DuplicateKeyError:
         pass
+
+
+async def track_auto_clear_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
+    """Track postingan channel yang mengandung keyword (casino, slot, dll) untuk dihapus otomatis.
+
+    Bot menerima channel_post → cek apakah channel termasuk auto_clear target →
+    cek apakah text/caption mengandung keyword → simpan ke MongoDB untuk dihapus nanti.
+    Keyword dideteksi case-insensitive di text DAN caption.
+    Juga mendeteksi pattern gambling: MEGA888, 918KISS, PRAGMATIC, deposit/cuci, promo bonus, dll.
+    """
+    if db is None:
+        return
+
+    chat_id = str(message.chat.id)
+
+    # Ambil config auto_clear dari MongoDB (per bot atau global)
+    clear_config = await _get_auto_clear_config(bot_object_id)
+    if not clear_config:
+        return
+    if not clear_config.get("enabled", True):
+        return
+
+    target_channels = clear_config.get("channel_ids") or []
+    if not target_channels:
+        return
+    if chat_id not in target_channels:
+        return
+
+    # Gabungkan text dan caption untuk pengecekan
+    text_content = ((message.text or "") + " " + (message.caption or "")).lower().strip()
+    if not text_content:
+        return
+
+    # Cek keyword match
+    keywords = clear_config.get("keywords") or AUTO_CLEAR_KEYWORDS
+    matched = False
+    for kw in keywords:
+        if kw.lower() in text_content:
+            matched = True
+            break
+
+    # Deteksi tambahan: pattern gambling umum (MEGA888, 918KISS, slot online, deposit/cuci, dll)
+    if not matched:
+        gambling_patterns = [
+            r"mega\s*888", r"918\s*kiss", r"pragmatic", r"xe88", r"pussy\s*888",
+            r"joker\s*123", r"live22", r"rollex", r"ace333",
+            r"modal\s*:\s*rm", r"cuci\s*:\s*rm", r"deposit.*bonus",
+            r"welcome\s*bonus", r"daily\s*bonus", r"free\s*credit",
+            r"klaim.*sehari", r"angpao\s*rm",
+        ]
+        for pattern in gambling_patterns:
+            if re.search(pattern, text_content):
+                matched = True
+                break
+
+    if not matched:
+        return
+
+    # Simpan ke collection auto_clear_tracked untuk dihapus saat scheduler jalan
+    doc_key = f"ac_clear:{chat_id}:{message.message_id}"
+    doc = {
+        "key": doc_key,
+        "bot_object_id": bot_object_id,
+        "chat_id": int(message.chat.id),
+        "message_id": int(message.message_id),
+        "matched_text": text_content[:200],  # Simpan potongan text untuk log
+        "date": now_app_tz().strftime("%Y-%m-%d"),
+        "tracked_at": now_utc(),
+        "deleted": False,
+    }
+
+    try:
+        await db.auto_clear_tracked.update_one(
+            {"key": doc_key},
+            {"$setOnInsert": doc},
+            upsert=True,
+        )
+        logger.debug("Auto clear tracked: chat=%s msg=%s keyword match", chat_id, message.message_id)
+    except DuplicateKeyError:
+        pass
+
+
+async def _get_auto_clear_config(bot_object_id: str) -> Optional[Dict[str, Any]]:
+    """Ambil konfigurasi auto_clear. Prioritas: global MongoDB (website) → per-bot → ENV fallback."""
+    if db is None:
+        return None
+
+    # Prioritas 1: Global config dari website (MongoDB)
+    global_config = await db.auto_clear_config.find_one({"_id": "global"})
+    if global_config and global_config.get("channel_ids"):
+        global_config.pop("_id", None)
+        if not global_config.get("keywords"):
+            global_config["keywords"] = DEFAULT_CLEAR_KEYWORDS
+        return global_config
+
+    # Prioritas 2: Per-bot config (kalau mau beda setting per bot)
+    bot_config = await db.auto_clear_config.find_one({"bot_object_id": bot_object_id})
+    if bot_config and bot_config.get("channel_ids"):
+        bot_config.pop("_id", None)
+        if not bot_config.get("keywords"):
+            bot_config["keywords"] = DEFAULT_CLEAR_KEYWORDS
+        return bot_config
+
+    # Prioritas 3: Fallback ke ENV (opsional, biasanya kosong)
+    if AUTO_CLEAR_CHANNEL_IDS:
+        return {
+            "enabled": True,
+            "channel_ids": AUTO_CLEAR_CHANNEL_IDS,
+            "keywords": AUTO_CLEAR_KEYWORDS or DEFAULT_CLEAR_KEYWORDS,
+        }
+
+    return None
+
+
+async def _run_auto_clear_job():
+    """Hapus semua pesan yang di-track hari ini dari channel target.
+
+    Dipanggil oleh scheduler jam 00:00 WIB atau trigger manual.
+    """
+    if db is None:
+        return {"ok": False, "error": "DB not available"}
+
+    today = now_app_tz().strftime("%Y-%m-%d")
+
+    # Ambil semua tracked posts hari ini yang belum dihapus
+    pending = await db.auto_clear_tracked.find({
+        "date": today,
+        "deleted": False,
+    }).to_list(length=5000)
+
+    if not pending:
+        logger.debug("Auto clear: tidak ada post untuk dihapus hari ini (%s)", today)
+        return {"ok": True, "deleted": 0, "failed": 0, "date": today}
+
+    deleted = 0
+    failed = 0
+    delete_delay = float(GLOBAL_RUNTIME_SETTINGS.get("auto_clear_delete_delay", AUTO_CLEAR_DELETE_DELAY))
+
+    # Group by bot_object_id agar pakai bot instance yang benar
+    from collections import defaultdict
+    by_bot: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for doc in pending:
+        by_bot[doc["bot_object_id"]].append(doc)
+
+    for bot_oid, docs in by_bot.items():
+        # Ambil bot doc untuk mendapatkan token
+        bot_doc = await db.bots.find_one({"_id": ObjectId(bot_oid)})
+        if not bot_doc or not bot_doc.get("token"):
+            failed += len(docs)
+            continue
+
+        try:
+            bot = await get_bot_instance(bot_doc)
+        except Exception:
+            failed += len(docs)
+            continue
+
+        try:
+            for doc in docs:
+                try:
+                    await bot.delete_message(chat_id=doc["chat_id"], message_id=doc["message_id"])
+                    deleted += 1
+                    # Tandai sebagai deleted
+                    await db.auto_clear_tracked.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"deleted": True, "deleted_at": now_utc()}},
+                    )
+                except TelegramAPIError as exc:
+                    # Pesan mungkin sudah dihapus manual atau terlalu lama
+                    logger.debug("Auto clear delete failed: chat=%s msg=%s error=%s", doc["chat_id"], doc["message_id"], exc)
+                    failed += 1
+                    # Tandai juga agar tidak retry terus
+                    await db.auto_clear_tracked.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"deleted": True, "delete_error": str(exc)[:100], "deleted_at": now_utc()}},
+                    )
+                await asyncio.sleep(delete_delay)
+        finally:
+            with suppress(Exception):
+                await bot.session.close()
+
+    logger.info("Auto clear job done: date=%s deleted=%d failed=%d", today, deleted, failed)
+    return {"ok": True, "deleted": deleted, "failed": failed, "date": today}
+
+
+async def _auto_clear_scheduler():
+    """Background scheduler: hapus post yang mengandung keyword setiap hari pada jam yang ditentukan."""
+    while True:
+        try:
+            if db is None:
+                await asyncio.sleep(60)
+                continue
+
+            # Cek enabled dari MongoDB config (bukan runtime dict)
+            global_config = await db.auto_clear_config.find_one({"_id": "global"})
+            if not global_config or not global_config.get("enabled", False):
+                await asyncio.sleep(300)
+                continue
+
+            now = now_app_tz()
+            today = now.strftime("%Y-%m-%d")
+
+            target_hour = int(global_config.get("clear_hour", 0) or 0)
+            target_minute = int(global_config.get("clear_minute", 0) or 0)
+
+            # Cek apakah sudah lewat jam target
+            if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                # Cek flag hari ini
+                flag = await db.auto_clear_flags.find_one({"_id": today})
+                if not flag:
+                    logger.info("Auto clear scheduler: running daily clear at %02d:%02d WIB...", now.hour, now.minute)
+
+                    result = await _run_auto_clear_job()
+
+                    # Set flag
+                    await db.auto_clear_flags.update_one(
+                        {"_id": today},
+                        {"$set": {"done": True, "result": result, "at": now_utc()}},
+                        upsert=True,
+                    )
+
+                # Sudah selesai hari ini, tunggu besok
+                from datetime import timedelta
+                tomorrow = now.replace(hour=0, minute=5, second=0, microsecond=0) + timedelta(days=1)
+                wait = (tomorrow - now).total_seconds()
+                await asyncio.sleep(max(wait, 60))
+                continue
+
+            # Belum waktunya, tunggu
+            await asyncio.sleep(60)
+
+        except asyncio.CancelledError:
+            break
+        except Exception as exc:
+            logger.exception("Auto clear scheduler error: %s", exc)
+            await asyncio.sleep(60)
+
+
+_auto_clear_scheduler_task: Optional[asyncio.Task] = None
 
 
 async def queue_auto_content_post(message: Message, bot_doc: Dict[str, Any], bot_object_id: str):
@@ -4827,6 +5102,8 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         await queue_auto_content_post(message, bot_doc, bot_object_id)
         # Content Plan: queue media dari Channel Sumber ke content plan
         await queue_content_plan_post(message, bot_doc, bot_object_id)
+        # Auto Clear: track post yang mengandung keyword casino untuk dihapus nanti
+        await track_auto_clear_post(message, bot_doc, bot_object_id)
 
     @router.message()
     async def on_owner_upload(message: Message):
@@ -5304,6 +5581,11 @@ async def on_startup():
     _content_plan_scheduler_task = asyncio.create_task(_content_plan_scheduler())
     logger.info("Content plan scheduler started.")
 
+    # Start auto clear scheduler (hapus post casino otomatis — config dari website)
+    global _auto_clear_scheduler_task
+    _auto_clear_scheduler_task = asyncio.create_task(_auto_clear_scheduler())
+    logger.info("Auto clear scheduler started.")
+
 
 @app.on_event("shutdown")
 async def on_shutdown():
@@ -5327,6 +5609,12 @@ async def on_shutdown():
         _content_plan_scheduler_task.cancel()
         with suppress(asyncio.CancelledError):
             await _content_plan_scheduler_task
+    # Cancel auto clear scheduler
+    global _auto_clear_scheduler_task
+    if _auto_clear_scheduler_task:
+        _auto_clear_scheduler_task.cancel()
+        with suppress(asyncio.CancelledError):
+            await _auto_clear_scheduler_task
     # Jangan hapus webhook saat container restart normal; cukup tutup session lokal.
     # Kalau webhook dihapus saat deploy, bot bisa terlihat mati sampai auto-start selesai.
     for key in list(bot_runners.keys()):
@@ -5476,6 +5764,101 @@ async def save_global_runtime(payload: GlobalRuntimeSettingsRequest, _: bool = D
         "settings": get_global_runtime_settings(),
         "updated_bots": updated_bots,
     }
+
+
+# =========================
+# AUTO CLEAR CHANNEL POSTS API
+# =========================
+
+class AutoClearConfigRequest(BaseModel):
+    enabled: bool = True
+    channel_ids: List[str] = Field(default_factory=list)
+    keywords: List[str] = Field(default_factory=lambda: ["casino"])
+    clear_hour: Optional[int] = None  # Jam WIB untuk clear (default 0 = jam 00:00)
+    clear_minute: Optional[int] = None
+
+
+@app.get("/api/auto-clear/config")
+async def get_auto_clear_config(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Ambil konfigurasi auto clear saat ini."""
+    config = await db.auto_clear_config.find_one({"_id": "global"})
+    if not config:
+        # Belum pernah disimpan dari website — tampilkan default kosong
+        config = {
+            "enabled": True,
+            "channel_ids": [],
+            "keywords": DEFAULT_CLEAR_KEYWORDS,
+            "clear_hour": 0,
+            "clear_minute": 0,
+        }
+    else:
+        config.pop("_id", None)
+        # Pastikan keywords punya default
+        if not config.get("keywords"):
+            config["keywords"] = DEFAULT_CLEAR_KEYWORDS
+    return {"config": config}
+
+
+@app.post("/api/auto-clear/config")
+async def save_auto_clear_config(payload: AutoClearConfigRequest, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Simpan konfigurasi auto clear dari website."""
+    clean_channel_ids = [str(c).strip() for c in payload.channel_ids if str(c).strip()]
+    clean_keywords = [k.strip().lower() for k in payload.keywords if k.strip()]
+
+    if not clean_keywords:
+        clean_keywords = DEFAULT_CLEAR_KEYWORDS
+
+    doc = {
+        "enabled": payload.enabled,
+        "channel_ids": clean_channel_ids,
+        "keywords": clean_keywords,
+        "clear_hour": payload.clear_hour if payload.clear_hour is not None else 0,
+        "clear_minute": payload.clear_minute if payload.clear_minute is not None else 0,
+        "updated_at": now_utc(),
+    }
+
+    await db.auto_clear_config.update_one(
+        {"_id": "global"},
+        {"$set": doc},
+        upsert=True,
+    )
+
+    # Update runtime settings
+    GLOBAL_RUNTIME_SETTINGS["auto_clear_enabled"] = payload.enabled
+    if payload.clear_hour is not None:
+        GLOBAL_RUNTIME_SETTINGS["auto_clear_hour"] = payload.clear_hour
+    if payload.clear_minute is not None:
+        GLOBAL_RUNTIME_SETTINGS["auto_clear_minute"] = payload.clear_minute
+
+    return {"message": "Konfigurasi auto clear disimpan.", "config": doc}
+
+
+@app.post("/api/auto-clear/trigger")
+async def trigger_auto_clear(_: bool = Depends(require_admin), __=Depends(require_db)):
+    """Trigger manual hapus post yang sudah di-track hari ini."""
+    result = await _run_auto_clear_job()
+    return result
+
+
+@app.get("/api/auto-clear/tracked")
+async def get_auto_clear_tracked(
+    date: Optional[str] = None,
+    _: bool = Depends(require_admin),
+    __=Depends(require_db),
+):
+    """Lihat post yang sudah di-track untuk dihapus."""
+    target_date = date or now_app_tz().strftime("%Y-%m-%d")
+    docs = await db.auto_clear_tracked.find({"date": target_date}).sort("tracked_at", -1).to_list(length=500)
+    items = []
+    for doc in docs:
+        items.append({
+            "chat_id": doc.get("chat_id"),
+            "message_id": doc.get("message_id"),
+            "matched_text": doc.get("matched_text", "")[:100],
+            "deleted": doc.get("deleted", False),
+            "tracked_at": doc.get("tracked_at", ""),
+        })
+    return {"date": target_date, "total": len(items), "items": items}
 
 
 @app.get("/api/template-presets")
