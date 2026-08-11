@@ -3847,6 +3847,49 @@ async def run_content_plan_job(
 
                             await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
 
+                # === MIRROR REGISTRY: kirim ke channel yang ter-register via /mirror ===
+                registry_group_id = bot_doc.get("group_id") if bot_doc else (plan.get("group_id") or "")
+                if not registry_group_id:
+                    # Coba ambil dari bot terluar
+                    registry_group_id = outer_bot_doc.get("group_id") or ""
+                if registry_group_id and thumb_file_id:
+                    registered_mirrors = await db.mirror_registry.find({"group_id": registry_group_id}).to_list(length=200)
+                    # Exclude channel yang sudah ada di distribution_channels dan mirror_channels manual
+                    already_posted = set()
+                    for ch in multi_channels:
+                        with suppress(Exception):
+                            already_posted.add(int(ch.get("chat_id", 0)))
+                    for m in (plan.get("mirror_channels") or []):
+                        for cid in (m.get("chat_ids") or []):
+                            with suppress(Exception):
+                                already_posted.add(int(cid))
+                        if m.get("chat_id"):
+                            with suppress(Exception):
+                                already_posted.add(int(m["chat_id"]))
+
+                    for reg in registered_mirrors:
+                        reg_chat_id = reg.get("chat_id")
+                        if not reg_chat_id or int(reg_chat_id) in already_posted:
+                            continue
+                        # Kirim dengan Rich Message: foto + "Tekan Link Bawah" + link + buttons
+                        plan_buttons_for_mirror = plan.get("buttons") or []
+                        if plan_use_rich and plan_buttons_for_mirror:
+                            mirror_reg_html = f"<b><em>Tekan Link Bawah Untuk Video Surprise</em></b>\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n{public_link}"
+                            # Embed foto
+                            mirror_reg_photo = ""
+                            if thumb_file_id and 'local_path' in dir() and local_path:
+                                mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{local_path}"/>'
+                            if mirror_reg_photo:
+                                mirror_reg_html = mirror_reg_photo + "\n" + mirror_reg_html
+                            with suppress(Exception):
+                                await send_rich_message(outer_bot_doc["token"], int(reg_chat_id), mirror_reg_html.strip(), plan_buttons_for_mirror)
+                        else:
+                            # Fallback tanpa rich: foto + caption simpel
+                            mirror_caption = f"Tekan Link Bawah Untuk Video Surprise\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n👉 {public_link}"
+                            with suppress(Exception):
+                                await outer_bot.send_photo(int(reg_chat_id), thumb_file_id, caption=mirror_caption[:1024])
+                        await asyncio.sleep(0.5)
+
             except TelegramAPIError as exc:
                 failed += 1
                 last_error = f"TelegramAPI: {exc}"
