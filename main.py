@@ -3848,7 +3848,7 @@ async def run_content_plan_job(
                             await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
 
                 # === MIRROR REGISTRY: kirim ke channel yang ter-register via /mirror ===
-                registry_group_id = bot_doc.get("group_id") if bot_doc else (plan.get("group_id") or "")
+                registry_group_id = outer_bot_doc.get("group_id") or (plan.get("group_id") or "")
                 if not registry_group_id:
                     # Coba ambil dari bot terluar
                     registry_group_id = outer_bot_doc.get("group_id") or ""
