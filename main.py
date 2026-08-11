@@ -4709,6 +4709,39 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         bot_doc = await get_cached_bot_doc(bot_object_id)
         if not bot_doc:
             return
+
+        # Command /mirror: register channel ini sebagai mirror
+        text = message.text or ""
+        if text.strip().lower() in ("/mirror", "/mirror@" + str(bot_doc.get("username") or "").lower()):
+            chat_id = message.chat.id
+            chat_title = message.chat.title or str(chat_id)
+            # Cari content plan aktif untuk bot ini (plan yang bot terluar = bot ini)
+            plans = await db.content_plans.find({"enabled": True, "bot_chain": {"$elemMatch": {"$eq": bot_object_id}}}).to_list(length=50)
+            if not plans:
+                return
+            # Tambah ke mirror_channels di plan pertama yang ditemukan
+            plan = plans[0]
+            plan_id = str(plan["_id"])
+            existing_mirrors = plan.get("mirror_channels") or []
+            # Cek apakah sudah terdaftar
+            already = False
+            for m in existing_mirrors:
+                ids = m.get("chat_ids") or ([m.get("chat_id")] if m.get("chat_id") else [])
+                if str(chat_id) in [str(i) for i in ids]:
+                    already = True
+                    break
+            if already:
+                with suppress(Exception):
+                    await message.reply(f"✅ Channel ini sudah terdaftar sebagai mirror.")
+                return
+            # Tambah sebagai mirror group baru (tanpa template — pakai default nanti)
+            new_mirror = {"chat_ids": [str(chat_id)], "chat_title": chat_title, "use_rich_message": False, "caption_template": "", "buttons": []}
+            existing_mirrors.append(new_mirror)
+            await db.content_plans.update_one({"_id": plan["_id"]}, {"$set": {"mirror_channels": existing_mirrors}})
+            with suppress(Exception):
+                await message.reply(f"✅ Channel <b>{chat_title}</b> terdaftar sebagai mirror untuk plan <b>{plan.get('name', '')}</b>.", parse_mode="HTML")
+            return
+
         # Direct Channel Import: daftarkan ke storage_posts pool
         await import_storage_channel_post(message, bot_doc, bot_object_id)
         # Auto Content: queue media dari Channel Sumber Konten
