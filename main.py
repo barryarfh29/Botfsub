@@ -1629,6 +1629,8 @@ async def ensure_indexes():
     await db.template_presets.create_index("updated_at")
     await db.bots.create_index("group_id")
     await db.bot_groups.create_index("name")
+    await db.mirror_registry.create_index("key", unique=True)
+    await db.mirror_registry.create_index("group_id")
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1), ("channels_signature", 1)], unique=True)
     await db.join_verified_users.create_index([("bot_object_id", 1), ("user_id", 1)])
     # Auto Content Generator
@@ -4704,6 +4706,40 @@ def create_dispatcher(bot_object_id: str) -> Dispatcher:
         )
         await message.answer(text)
 
+    @router.channel_post(Command("mirror"))
+    async def on_mirror_register(message: Message):
+        """Register channel ini sebagai mirror. Kirim /mirror di channel → auto-register."""
+        bot_doc = await get_cached_bot_doc(bot_object_id)
+        if not bot_doc:
+            return
+
+        chat_id = message.chat.id
+        chat_title = message.chat.title or str(chat_id)
+
+        # Cek apakah channel ini sudah terdaftar sebagai mirror
+        group_id = bot_doc.get("group_id")
+        if not group_id:
+            return
+
+        # Simpan ke collection mirror_channels
+        mirror_key = f"{group_id}:{chat_id}"
+        await db.mirror_registry.update_one(
+            {"key": mirror_key},
+            {"$set": {
+                "key": mirror_key,
+                "group_id": group_id,
+                "bot_object_id": bot_object_id,
+                "chat_id": int(chat_id),
+                "title": chat_title,
+                "registered_at": now_utc(),
+            }},
+            upsert=True,
+        )
+        logger.debug("Mirror registered: bot=%s channel=%s (%s)", bot_doc.get("username"), chat_id, chat_title)
+        # Hapus pesan command agar tidak terlihat di channel
+        with suppress(Exception):
+            await message.delete()
+
     @router.channel_post()
     async def on_channel_database_post(message: Message):
         bot_doc = await get_cached_bot_doc(bot_object_id)
@@ -5665,6 +5701,24 @@ async def get_bot_group(group_id: str, _: bool = Depends(require_admin), __=Depe
         "group": serialize_doc(group),
         "bots": [serialize_doc(b) for b in bots],
     }
+
+
+@app.get("/api/bot-groups/{group_id}/mirrors")
+async def list_mirror_channels(group_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """List semua channel mirror yang ter-register via /mirror command untuk group ini."""
+    docs = await db.mirror_registry.find({"group_id": group_id}).sort("registered_at", -1).to_list(length=200)
+    return {"mirrors": [serialize_doc(d) for d in docs]}
+
+
+@app.delete("/api/bot-groups/{group_id}/mirrors/{mirror_id}")
+async def remove_mirror_channel(group_id: str, mirror_id: str, _: bool = Depends(require_admin), __=Depends(require_db)):
+    """Hapus mirror channel dari registry."""
+    try:
+        oid = ObjectId(mirror_id)
+    except Exception:
+        raise HTTPException(status_code=400, detail="Mirror ID tidak valid")
+    await db.mirror_registry.delete_one({"_id": oid, "group_id": group_id})
+    return {"message": "Mirror channel dihapus."}
 
 
 @app.put("/api/bot-groups/{group_id}")
