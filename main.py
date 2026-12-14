@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import hashlib
 import html
 import logging
@@ -3766,7 +3766,7 @@ async def pick_thumbnail_caption(plan_id: str) -> Optional[Dict[str, Any]]:
     if not unused:
         # Cek apakah plan ini punya setting recycle
         plan = await db.content_plans.find_one({"_id": ObjectId(plan_id)})
-        recycle = bool((plan or {}).get("recycle_thumbnails", False))
+        recycle = bool((plan or {}).get("recycle_thumbnails", True))
         if recycle:
             # Reset semua thumbnail jadi unused
             result = await db.content_thumbnails.update_many(
@@ -4027,21 +4027,34 @@ async def run_content_plan_job(
                     )
                     if not rich_result.get("ok"):
                         # Fallback ke send biasa kalau rich message gagal
+                        err_code = rich_result.get("error_code")
+                        err_desc = rich_result.get("description", "")
                         logger.error("sendRichMessage FAILED: channel=%s index=%s error_code=%s description=%s",
-                                     active_chat_id, index, rich_result.get("error_code"), rich_result.get("description", "")[:300])
-                        if thumb_file_id:
-                            send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
-                            await outer_bot.send_photo(
-                                active_chat_id, thumb_file_id,
-                                caption=send_caption,
-                                reply_markup=post_reply_markup,
-                            )
+                                     active_chat_id, index, err_code, err_desc[:300])
+                        # Kalau channel tidak ditemukan / bot bukan member → skip item ini, jangan crash
+                        if err_code == 400 and "chat not found" in str(err_desc).lower():
+                            logger.warning("Channel %s not found, skipping item %s", active_chat_id, index)
+                            failed += 1
+                            last_error = f"Channel {active_chat_id} not found"
                         else:
-                            await outer_bot.send_message(
-                                active_chat_id, post_caption,
-                                reply_markup=post_reply_markup,
-                                disable_web_page_preview=True,
-                            )
+                            try:
+                                if thumb_file_id:
+                                    send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
+                                    await outer_bot.send_photo(
+                                        active_chat_id, thumb_file_id,
+                                        caption=send_caption,
+                                        reply_markup=post_reply_markup,
+                                    )
+                                else:
+                                    await outer_bot.send_message(
+                                        active_chat_id, post_caption,
+                                        reply_markup=post_reply_markup,
+                                        disable_web_page_preview=True,
+                                    )
+                            except TelegramAPIError as _fallback_exc:
+                                logger.warning("Fallback send also failed: channel=%s error=%s", active_chat_id, _fallback_exc)
+                                failed += 1
+                                last_error = f"TelegramAPI fallback: {_fallback_exc}"
                 elif thumb_file_id:
                     # Ada thumbnail dari pool → kirim sebagai foto + caption
                     send_caption = post_caption[:1024] if len(post_caption) > 1024 else post_caption
@@ -4063,7 +4076,7 @@ async def run_content_plan_job(
 
                 # === MIRROR: copy konten yang sama ke mirror channels ===
                 mirror_channels = plan.get("mirror_channels") or []
-                if mirror_channels and thumb_file_id:
+                if mirror_channels:
                     for mirror in mirror_channels:
                         # Support both: chat_id (singular) dan chat_ids (array)
                         chat_ids_raw = mirror.get("chat_ids") or []
@@ -4081,26 +4094,32 @@ async def run_content_plan_job(
                             except (ValueError, TypeError):
                                 continue
 
+                            # Opsi A: tiap mirror channel ambil thumbnail berbeda dari pool
+                            mirror_thumb_pair = await pick_thumbnail_caption(plan_id)
+                            if mirror_thumb_pair:
+                                mirror_thumb_file_id = mirror_thumb_pair.get("file_id")
+                                mirror_post_title = str(mirror_thumb_pair.get("caption") or post_title)
+                            else:
+                                # Pool habis — fallback ke thumbnail utama item ini
+                                mirror_thumb_file_id = thumb_file_id
+                                mirror_post_title = post_title
+
                             # Render dan kirim per channel
                             if mirror_use_rich and mirror_buttons:
                                 # Rich Message mode untuk mirror
                                 if mirror_rich_template:
                                     mirror_html = mirror_rich_template
-                                    for k, v in values.items():
+                                    for k, v in {**values, "title": mirror_post_title}.items():
                                         mirror_html = mirror_html.replace("{" + k + "}", str(v))
                                 else:
-                                    mirror_html = f"<b>{post_title}</b>\n\n{public_link}"
+                                    mirror_html = f"<b>{mirror_post_title}</b>\n\n{public_link}"
 
-                                # Download thumbnail (reuse jika sudah di-download tadi)
+                                # Download thumbnail mirror ke lokal
                                 mirror_photo_html = ""
-                                if thumb_file_id:
-                                    if 'local_path' in dir() and local_path:
-                                        mirror_photo_url = f"{WEBHOOK_BASE_URL}/uploads/{local_path}"
-                                        mirror_photo_html = f'<img src="{mirror_photo_url}"/>'
-                                    else:
-                                        m_local = await download_telegram_file_to_local(outer_bot_doc["token"], thumb_file_id)
-                                        if m_local:
-                                            mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
+                                if mirror_thumb_file_id:
+                                    m_local = await download_telegram_file_to_local(outer_bot_doc["token"], mirror_thumb_file_id)
+                                    if m_local:
+                                        mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
 
                                 if mirror_photo_html and "<img" not in mirror_html:
                                     mirror_html = mirror_photo_html + "\n" + mirror_html
@@ -4111,14 +4130,18 @@ async def run_content_plan_job(
                                 # Mode biasa: send_photo dengan caption template
                                 if mirror_caption_template:
                                     m_caption = mirror_caption_template
-                                    for k, v in values.items():
+                                    for k, v in {**values, "title": mirror_post_title}.items():
                                         m_caption = m_caption.replace("{" + k + "}", str(v))
                                 else:
                                     m_caption = post_caption
 
                                 m_caption = m_caption[:1024]
-                                with suppress(Exception):
-                                    await outer_bot.send_photo(mirror_chat_id, thumb_file_id, caption=m_caption)
+                                if mirror_thumb_file_id:
+                                    with suppress(Exception):
+                                        await outer_bot.send_photo(mirror_chat_id, mirror_thumb_file_id, caption=m_caption)
+                                else:
+                                    with suppress(Exception):
+                                        await outer_bot.send_message(mirror_chat_id, m_caption, disable_web_page_preview=True)
 
                             await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
 
@@ -4146,14 +4169,23 @@ async def run_content_plan_job(
                         reg_chat_id = reg.get("chat_id")
                         if not reg_chat_id or int(reg_chat_id) in already_posted:
                             continue
+                        # Opsi A: tiap registry channel ambil thumbnail berbeda dari pool
+                        reg_thumb_pair = await pick_thumbnail_caption(plan_id)
+                        if reg_thumb_pair:
+                            reg_thumb_file_id = reg_thumb_pair.get("file_id")
+                        else:
+                            # Pool habis — fallback ke thumbnail utama item ini
+                            reg_thumb_file_id = thumb_file_id
                         # Kirim dengan Rich Message: foto + "Tekan Link Bawah" + link + buttons
                         plan_buttons_for_mirror = plan.get("buttons") or []
                         if plan_use_rich and plan_buttons_for_mirror:
                             mirror_reg_html = f"<b><em>Tekan Link Bawah Untuk Video Surprise</em></b>\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n{public_link}"
-                            # Embed foto
+                            # Download thumbnail registry ke lokal
                             mirror_reg_photo = ""
-                            if thumb_file_id and 'local_path' in dir() and local_path:
-                                mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{local_path}"/>'
+                            if reg_thumb_file_id:
+                                reg_local = await download_telegram_file_to_local(outer_bot_doc["token"], reg_thumb_file_id)
+                                if reg_local:
+                                    mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{reg_local}"/>'
                             if mirror_reg_photo:
                                 mirror_reg_html = mirror_reg_photo + "\n" + mirror_reg_html
                             with suppress(Exception):
@@ -4161,8 +4193,12 @@ async def run_content_plan_job(
                         else:
                             # Fallback tanpa rich: foto + caption simpel
                             mirror_caption = f"Tekan Link Bawah Untuk Video Surprise\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n👉 {public_link}"
-                            with suppress(Exception):
-                                await outer_bot.send_photo(int(reg_chat_id), thumb_file_id, caption=mirror_caption[:1024])
+                            if reg_thumb_file_id:
+                                with suppress(Exception):
+                                    await outer_bot.send_photo(int(reg_chat_id), reg_thumb_file_id, caption=mirror_caption[:1024])
+                            else:
+                                with suppress(Exception):
+                                    await outer_bot.send_message(int(reg_chat_id), mirror_caption, disable_web_page_preview=True)
                         await asyncio.sleep(0.5)
 
             except TelegramAPIError as exc:
@@ -7954,3 +7990,4 @@ if __name__ == "__main__":
     import uvicorn
 
     uvicorn.run("main:app", host="0.0.0.0", port=PORT, reload=False, log_level="info", access_log=False)
+
