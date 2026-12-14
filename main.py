@@ -4176,29 +4176,40 @@ async def run_content_plan_job(
                         else:
                             # Pool habis — fallback ke thumbnail utama item ini
                             reg_thumb_file_id = thumb_file_id
-                        # Kirim dengan Rich Message: foto + "Tekan Link Bawah" + link + buttons
+                        # Kirim dengan Rich Message: foto + caption dari pool + link + buttons
                         plan_buttons_for_mirror = plan.get("buttons") or []
+                        # Ambil caption dari thumbnail pool untuk registry mirror (bukan hardcoded)
+                        reg_caption_text = str(reg_thumb_pair.get("caption") if reg_thumb_pair else post_title)
                         if plan_use_rich and plan_buttons_for_mirror:
-                            mirror_reg_html = f"<b><em>Tekan Link Bawah Untuk Video Surprise</em></b>\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n{public_link}"
+                            # Gunakan rich template plan kalau ada, fallback ke caption pool
+                            if active_rich_template:
+                                mirror_reg_html = active_rich_template
+                                for k, v in {**values, "title": reg_caption_text}.items():
+                                    mirror_reg_html = mirror_reg_html.replace("{" + k + "}", str(v))
+                            else:
+                                mirror_reg_html = f"<b>{reg_caption_text}</b>\n\n{public_link}"
                             # Download thumbnail registry ke lokal
                             mirror_reg_photo = ""
                             if reg_thumb_file_id:
                                 reg_local = await download_telegram_file_to_local(outer_bot_doc["token"], reg_thumb_file_id)
                                 if reg_local:
                                     mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{reg_local}"/>'
-                            if mirror_reg_photo:
+                            if mirror_reg_photo and "<img" not in mirror_reg_html:
                                 mirror_reg_html = mirror_reg_photo + "\n" + mirror_reg_html
                             with suppress(Exception):
                                 await send_rich_message(outer_bot_doc["token"], int(reg_chat_id), mirror_reg_html.strip(), plan_buttons_for_mirror)
                         else:
-                            # Fallback tanpa rich: foto + caption simpel
-                            mirror_caption = f"Tekan Link Bawah Untuk Video Surprise\n🎁🎁🎁🎁🎁🎁🎁🎁🎁🎁\n\n👉 {public_link}"
+                            # Fallback tanpa rich: foto + caption dari pool
+                            reg_rendered_caption = caption_template
+                            for k, v in {**values, "title": reg_caption_text}.items():
+                                reg_rendered_caption = reg_rendered_caption.replace("{" + k + "}", str(v))
+                            reg_rendered_caption = re.sub(r"\n{3,}", "\n\n", reg_rendered_caption).strip()
                             if reg_thumb_file_id:
                                 with suppress(Exception):
-                                    await outer_bot.send_photo(int(reg_chat_id), reg_thumb_file_id, caption=mirror_caption[:1024])
+                                    await outer_bot.send_photo(int(reg_chat_id), reg_thumb_file_id, caption=reg_rendered_caption[:1024])
                             else:
                                 with suppress(Exception):
-                                    await outer_bot.send_message(int(reg_chat_id), mirror_caption, disable_web_page_preview=True)
+                                    await outer_bot.send_message(int(reg_chat_id), reg_rendered_caption, disable_web_page_preview=True)
                         await asyncio.sleep(0.5)
 
             except TelegramAPIError as exc:
@@ -4271,21 +4282,24 @@ async def _content_plan_scheduler():
                         target_minute = int(sched.get("minute", 0))
                         sched_batch = int(sched.get("batch", 1))
 
-                        if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                        # Hanya jalan tepat di menit jadwal (window ±1 menit), bukan setiap menit setelahnya
+                        at_schedule = (now.hour == target_hour and abs(now.minute - target_minute) <= 1)
+                        if at_schedule:
                             flag_id = f"cp_{plan_id}_{today}_s{idx}"
                             flag = await db.auto_content_flags.find_one({"_id": flag_id})
                             if not flag:
                                 logger.info("Content plan scheduler: running plan '%s' schedule #%d (%02d:%02d batch=%d)",
                                             plan.get("name"), idx, target_hour, target_minute, sched_batch)
-                                try:
-                                    await run_content_plan_job(plan, trigger="scheduled", batch_limit_override=sched_batch)
-                                except Exception as exc:
-                                    logger.exception("Content plan scheduler error: plan=%s schedule=%d error=%s", plan_id, idx, exc)
+                                # Pasang flag DULU sebelum jalankan job, cegah dobel kalau restart
                                 await db.auto_content_flags.update_one(
                                     {"_id": flag_id},
                                     {"$set": {"done": True, "at": now_utc()}},
                                     upsert=True,
                                 )
+                                try:
+                                    await run_content_plan_job(plan, trigger="scheduled", batch_limit_override=sched_batch)
+                                except Exception as exc:
+                                    logger.exception("Content plan scheduler error: plan=%s schedule=%d error=%s", plan_id, idx, exc)
                                 await asyncio.sleep(2)
                 else:
                     # Single schedule (legacy/fallback)
@@ -4298,20 +4312,23 @@ async def _content_plan_scheduler():
                     target_hour = int(target_hour)
                     target_minute = int(target_minute)
 
-                    if now.hour > target_hour or (now.hour == target_hour and now.minute >= target_minute):
+                    # Hanya jalan tepat di menit jadwal (window ±1 menit)
+                    at_schedule = (now.hour == target_hour and abs(now.minute - target_minute) <= 1)
+                    if at_schedule:
                         flag_id = f"cp_{plan_id}_{today}"
                         flag = await db.auto_content_flags.find_one({"_id": flag_id})
                         if not flag:
                             logger.info("Content plan scheduler: running plan '%s'", plan.get("name"))
-                            try:
-                                await run_content_plan_job(plan, trigger="scheduled")
-                            except Exception as exc:
-                                logger.exception("Content plan scheduler error: plan=%s error=%s", plan_id, exc)
+                            # Pasang flag DULU sebelum jalankan job, cegah dobel kalau restart
                             await db.auto_content_flags.update_one(
                                 {"_id": flag_id},
                                 {"$set": {"done": True, "at": now_utc()}},
                                 upsert=True,
                             )
+                            try:
+                                await run_content_plan_job(plan, trigger="scheduled")
+                            except Exception as exc:
+                                logger.exception("Content plan scheduler error: plan=%s error=%s", plan_id, exc)
                             await asyncio.sleep(2)
 
             await asyncio.sleep(60)
