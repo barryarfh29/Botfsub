@@ -4074,143 +4074,18 @@ async def run_content_plan_job(
                 posted += 1
                 logger.debug("Content plan posted: plan=%s index=%s/%s chain=%s public_link=%s", plan_id, index, total, len(bot_chain), public_link)
 
-                # === MIRROR: copy konten yang sama ke mirror channels ===
-                mirror_channels = plan.get("mirror_channels") or []
-                if mirror_channels:
-                    for mirror in mirror_channels:
-                        # Support both: chat_id (singular) dan chat_ids (array)
-                        chat_ids_raw = mirror.get("chat_ids") or []
-                        if not chat_ids_raw and mirror.get("chat_id"):
-                            chat_ids_raw = [mirror.get("chat_id")]
-
-                        mirror_buttons = mirror.get("buttons") or []
-                        mirror_use_rich = bool(mirror.get("use_rich_message", False))
-                        mirror_rich_template = str(mirror.get("rich_message_template") or "").strip()
-                        mirror_caption_template = str(mirror.get("caption_template") or "").strip()
-
-                        for raw_id in chat_ids_raw:
-                            try:
-                                mirror_chat_id = int(raw_id)
-                            except (ValueError, TypeError):
-                                continue
-
-                            # Opsi A: tiap mirror channel ambil thumbnail berbeda dari pool
-                            mirror_thumb_pair = await pick_thumbnail_caption(plan_id)
-                            if mirror_thumb_pair:
-                                mirror_thumb_file_id = mirror_thumb_pair.get("file_id")
-                                mirror_post_title = str(mirror_thumb_pair.get("caption") or post_title)
-                            else:
-                                # Pool habis — fallback ke thumbnail utama item ini
-                                mirror_thumb_file_id = thumb_file_id
-                                mirror_post_title = post_title
-
-                            # Render dan kirim per channel
-                            if mirror_use_rich and mirror_buttons:
-                                # Rich Message mode untuk mirror
-                                if mirror_rich_template:
-                                    mirror_html = mirror_rich_template
-                                    for k, v in {**values, "title": mirror_post_title}.items():
-                                        mirror_html = mirror_html.replace("{" + k + "}", str(v))
-                                else:
-                                    mirror_html = f"<b>{mirror_post_title}</b>\n\n{public_link}"
-
-                                # Download thumbnail mirror ke lokal
-                                mirror_photo_html = ""
-                                if mirror_thumb_file_id:
-                                    m_local = await download_telegram_file_to_local(outer_bot_doc["token"], mirror_thumb_file_id)
-                                    if m_local:
-                                        mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
-
-                                if mirror_photo_html and "<img" not in mirror_html:
-                                    mirror_html = mirror_photo_html + "\n" + mirror_html
-
-                                with suppress(Exception):
-                                    await send_rich_message(outer_bot_doc["token"], mirror_chat_id, mirror_html.strip(), mirror_buttons)
-                            else:
-                                # Mode biasa: send_photo dengan caption template
-                                if mirror_caption_template:
-                                    m_caption = mirror_caption_template
-                                    for k, v in {**values, "title": mirror_post_title}.items():
-                                        m_caption = m_caption.replace("{" + k + "}", str(v))
-                                else:
-                                    m_caption = post_caption
-
-                                m_caption = m_caption[:1024]
-                                if mirror_thumb_file_id:
-                                    with suppress(Exception):
-                                        await outer_bot.send_photo(mirror_chat_id, mirror_thumb_file_id, caption=m_caption)
-                                else:
-                                    with suppress(Exception):
-                                        await outer_bot.send_message(mirror_chat_id, m_caption, disable_web_page_preview=True)
-
-                            await asyncio.sleep(0.5)  # Delay antar mirror agar tidak flood
-
-                # === MIRROR REGISTRY: kirim ke channel yang ter-register via /mirror ===
-                registry_group_id = outer_bot_doc.get("group_id") or (plan.get("group_id") or "")
-                if not registry_group_id:
-                    # Coba ambil dari bot terluar
-                    registry_group_id = outer_bot_doc.get("group_id") or ""
-                if registry_group_id and thumb_file_id:
-                    registered_mirrors = await db.mirror_registry.find({"group_id": registry_group_id}).to_list(length=200)
-                    # Exclude channel yang sudah ada di distribution_channels dan mirror_channels manual
-                    already_posted = set()
-                    for ch in multi_channels:
-                        with suppress(Exception):
-                            already_posted.add(int(ch.get("chat_id", 0)))
-                    for m in (plan.get("mirror_channels") or []):
-                        for cid in (m.get("chat_ids") or []):
-                            with suppress(Exception):
-                                already_posted.add(int(cid))
-                        if m.get("chat_id"):
-                            with suppress(Exception):
-                                already_posted.add(int(m["chat_id"]))
-
-                    for reg in registered_mirrors:
-                        reg_chat_id = reg.get("chat_id")
-                        if not reg_chat_id or int(reg_chat_id) in already_posted:
-                            continue
-                        # Opsi A: tiap registry channel ambil thumbnail berbeda dari pool
-                        reg_thumb_pair = await pick_thumbnail_caption(plan_id)
-                        if reg_thumb_pair:
-                            reg_thumb_file_id = reg_thumb_pair.get("file_id")
-                        else:
-                            # Pool habis — fallback ke thumbnail utama item ini
-                            reg_thumb_file_id = thumb_file_id
-                        # Kirim dengan Rich Message: foto + caption dari pool + link + buttons
-                        plan_buttons_for_mirror = plan.get("buttons") or []
-                        # Ambil caption dari thumbnail pool untuk registry mirror (bukan hardcoded)
-                        reg_caption_text = str(reg_thumb_pair.get("caption") if reg_thumb_pair else post_title)
-                        if plan_use_rich and plan_buttons_for_mirror:
-                            # Gunakan rich template plan kalau ada, fallback ke caption pool
-                            if active_rich_template:
-                                mirror_reg_html = active_rich_template
-                                for k, v in {**values, "title": reg_caption_text}.items():
-                                    mirror_reg_html = mirror_reg_html.replace("{" + k + "}", str(v))
-                            else:
-                                mirror_reg_html = f"<b>{reg_caption_text}</b>\n\n{public_link}"
-                            # Download thumbnail registry ke lokal
-                            mirror_reg_photo = ""
-                            if reg_thumb_file_id:
-                                reg_local = await download_telegram_file_to_local(outer_bot_doc["token"], reg_thumb_file_id)
-                                if reg_local:
-                                    mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{reg_local}"/>'
-                            if mirror_reg_photo and "<img" not in mirror_reg_html:
-                                mirror_reg_html = mirror_reg_photo + "\n" + mirror_reg_html
-                            with suppress(Exception):
-                                await send_rich_message(outer_bot_doc["token"], int(reg_chat_id), mirror_reg_html.strip(), plan_buttons_for_mirror)
-                        else:
-                            # Fallback tanpa rich: foto + caption dari pool
-                            reg_rendered_caption = caption_template
-                            for k, v in {**values, "title": reg_caption_text}.items():
-                                reg_rendered_caption = reg_rendered_caption.replace("{" + k + "}", str(v))
-                            reg_rendered_caption = re.sub(r"\n{3,}", "\n\n", reg_rendered_caption).strip()
-                            if reg_thumb_file_id:
-                                with suppress(Exception):
-                                    await outer_bot.send_photo(int(reg_chat_id), reg_thumb_file_id, caption=reg_rendered_caption[:1024])
-                            else:
-                                with suppress(Exception):
-                                    await outer_bot.send_message(int(reg_chat_id), reg_rendered_caption, disable_web_page_preview=True)
-                        await asyncio.sleep(0.5)
+                # Simpan data item ini untuk dipakai mirror registry setelah semua distribusi selesai
+                # Mirror registry hanya jalan 1x per job (bukan per item)
+                if not hasattr(run_content_plan_job, '_mirror_ref') or index == 1:
+                    _mirror_ref_item = {
+                        "public_link": public_link,
+                        "post_title": post_title,
+                        "values": dict(values),
+                        "caption_template": caption_template,
+                        "plan_use_rich": plan_use_rich,
+                        "active_rich_template": active_rich_template,
+                        "active_buttons": active_buttons,
+                    }
 
             except TelegramAPIError as exc:
                 failed += 1
@@ -4229,6 +4104,138 @@ async def run_content_plan_job(
 
             if delay > 0 and index < total:
                 await asyncio.sleep(delay)
+
+        # === MIRROR: jalankan 1x setelah semua distribution channel selesai ===
+        # Pakai data dari item pertama yang berhasil (public_link, values, dll)
+        if posted > 0 and '_mirror_ref_item' in dir():
+            ref = _mirror_ref_item
+            ref_public_link = ref["public_link"]
+            ref_values = ref["values"]
+            ref_post_title = ref["post_title"]
+            ref_caption_template = ref["caption_template"]
+            ref_plan_use_rich = ref["plan_use_rich"]
+            ref_active_rich_template = ref["active_rich_template"]
+            ref_active_buttons = ref["active_buttons"]
+
+            # Kumpulkan semua channel yang sudah dapat post (untuk exclude)
+            already_posted: set = set()
+            for ch in multi_channels:
+                with suppress(Exception):
+                    already_posted.add(int(ch.get("chat_id", 0)))
+
+            # === MIRROR MANUAL (dari plan.mirror_channels) ===
+            mirror_channels = plan.get("mirror_channels") or []
+            for mirror in mirror_channels:
+                chat_ids_raw = mirror.get("chat_ids") or []
+                if not chat_ids_raw and mirror.get("chat_id"):
+                    chat_ids_raw = [mirror.get("chat_id")]
+                mirror_buttons = mirror.get("buttons") or []
+                mirror_use_rich = bool(mirror.get("use_rich_message", False))
+                mirror_rich_template = str(mirror.get("rich_message_template") or "").strip()
+                mirror_caption_template = str(mirror.get("caption_template") or "").strip()
+
+                for raw_id in chat_ids_raw:
+                    try:
+                        mirror_chat_id = int(raw_id)
+                    except (ValueError, TypeError):
+                        continue
+                    already_posted.add(mirror_chat_id)
+
+                    # Tiap mirror channel ambil thumbnail berbeda dari pool
+                    mirror_thumb_pair = await pick_thumbnail_caption(plan_id)
+                    if mirror_thumb_pair:
+                        mirror_thumb_file_id = mirror_thumb_pair.get("file_id")
+                        mirror_post_title = str(mirror_thumb_pair.get("caption") or ref_post_title)
+                    else:
+                        mirror_thumb_file_id = None
+                        mirror_post_title = ref_post_title
+
+                    if mirror_use_rich and mirror_buttons:
+                        if mirror_rich_template:
+                            mirror_html = mirror_rich_template
+                            for k, v in {**ref_values, "title": mirror_post_title}.items():
+                                mirror_html = mirror_html.replace("{" + k + "}", str(v))
+                        else:
+                            mirror_html = f"<b>{mirror_post_title}</b>\n\n{ref_public_link}"
+                        mirror_photo_html = ""
+                        if mirror_thumb_file_id:
+                            m_local = await download_telegram_file_to_local(outer_bot_doc["token"], mirror_thumb_file_id)
+                            if m_local:
+                                mirror_photo_html = f'<img src="{WEBHOOK_BASE_URL}/uploads/{m_local}"/>'
+                        if mirror_photo_html and "<img" not in mirror_html:
+                            mirror_html = mirror_photo_html + "\n" + mirror_html
+                        with suppress(Exception):
+                            await send_rich_message(outer_bot_doc["token"], mirror_chat_id, mirror_html.strip(), mirror_buttons)
+                    else:
+                        if mirror_caption_template:
+                            m_caption = mirror_caption_template
+                            for k, v in {**ref_values, "title": mirror_post_title}.items():
+                                m_caption = m_caption.replace("{" + k + "}", str(v))
+                        else:
+                            m_caption = ref_values.get("caption", ref_post_title)
+                        m_caption = str(m_caption)[:1024]
+                        if mirror_thumb_file_id:
+                            with suppress(Exception):
+                                await outer_bot.send_photo(mirror_chat_id, mirror_thumb_file_id, caption=m_caption)
+                        else:
+                            with suppress(Exception):
+                                await outer_bot.send_message(mirror_chat_id, m_caption, disable_web_page_preview=True)
+                    await asyncio.sleep(0.5)
+
+            # === MIRROR REGISTRY (via /mirror) ===
+            registry_group_id = outer_bot_doc.get("group_id") or ""
+            if registry_group_id:
+                registered_mirrors = await db.mirror_registry.find({"group_id": registry_group_id}).to_list(length=200)
+                plan_buttons_for_mirror = plan.get("buttons") or []
+
+                for reg in registered_mirrors:
+                    reg_chat_id = reg.get("chat_id")
+                    if not reg_chat_id:
+                        continue
+                    try:
+                        reg_chat_id_int = int(reg_chat_id)
+                    except (ValueError, TypeError):
+                        continue
+                    if reg_chat_id_int in already_posted:
+                        continue
+
+                    # Tiap registry channel ambil thumbnail berbeda dari pool
+                    reg_thumb_pair = await pick_thumbnail_caption(plan_id)
+                    if reg_thumb_pair:
+                        reg_thumb_file_id = reg_thumb_pair.get("file_id")
+                        reg_caption_text = str(reg_thumb_pair.get("caption") or ref_post_title)
+                    else:
+                        reg_thumb_file_id = None
+                        reg_caption_text = ref_post_title
+
+                    if ref_plan_use_rich and plan_buttons_for_mirror:
+                        if ref_active_rich_template:
+                            mirror_reg_html = ref_active_rich_template
+                            for k, v in {**ref_values, "title": reg_caption_text}.items():
+                                mirror_reg_html = mirror_reg_html.replace("{" + k + "}", str(v))
+                        else:
+                            mirror_reg_html = f"<b>{reg_caption_text}</b>\n\n{ref_public_link}"
+                        mirror_reg_photo = ""
+                        if reg_thumb_file_id:
+                            reg_local = await download_telegram_file_to_local(outer_bot_doc["token"], reg_thumb_file_id)
+                            if reg_local:
+                                mirror_reg_photo = f'<img src="{WEBHOOK_BASE_URL}/uploads/{reg_local}"/>'
+                        if mirror_reg_photo and "<img" not in mirror_reg_html:
+                            mirror_reg_html = mirror_reg_photo + "\n" + mirror_reg_html
+                        with suppress(Exception):
+                            await send_rich_message(outer_bot_doc["token"], reg_chat_id_int, mirror_reg_html.strip(), plan_buttons_for_mirror)
+                    else:
+                        reg_rendered_caption = ref_caption_template
+                        for k, v in {**ref_values, "title": reg_caption_text}.items():
+                            reg_rendered_caption = reg_rendered_caption.replace("{" + k + "}", str(v))
+                        reg_rendered_caption = re.sub(r"\n{3,}", "\n\n", reg_rendered_caption).strip()
+                        if reg_thumb_file_id:
+                            with suppress(Exception):
+                                await outer_bot.send_photo(reg_chat_id_int, reg_thumb_file_id, caption=reg_rendered_caption[:1024])
+                        else:
+                            with suppress(Exception):
+                                await outer_bot.send_message(reg_chat_id_int, reg_rendered_caption, disable_web_page_preview=True)
+                    await asyncio.sleep(0.5)
 
     finally:
         with suppress(Exception):
